@@ -12,6 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "torch>=2.4.0",
     "transformers>=5.27.0,<5.40.0",
+    "tokenizers>=0.20.0",
     "peft>=0.22.0",
     "accelerate>=1.4.0",
     "safetensors>=0.5.0",
@@ -31,7 +32,7 @@ edama-studio = "edama_studio.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-edama_studio = ["static/*", "assets/*"]
+edama_studio = ["static/*", "assets/*", "csrc/*", "docs/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

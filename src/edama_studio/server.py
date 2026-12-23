@@ -20,9 +20,14 @@ _PKG_DIR = Path(__file__).resolve().parent
 _STATIC_DIR = _PKG_DIR / "static"
 _ASSETS_DIR = _PKG_DIR / "assets"
 _REPO_ROOT = _PKG_DIR.parents[1]
+def _resolve_doc(name: str) -> Path:
+    packaged = _PKG_DIR / "docs" / name
+    return packaged if packaged.is_file() else (_REPO_ROOT / name)
+
+
 _DOCS_ALLOWLIST = {
-    "AI_AGENT_HOWTO_JA.md": _REPO_ROOT / "AI_AGENT_HOWTO_JA.md",
-    "CHARACTER_GUIDE_JA.md": _REPO_ROOT / "CHARACTER_GUIDE_JA.md",
+    "AI_AGENT_HOWTO_JA.md": _resolve_doc("AI_AGENT_HOWTO_JA.md"),
+    "CHARACTER_GUIDE_JA.md": _resolve_doc("CHARACTER_GUIDE_JA.md"),
 }
 
 

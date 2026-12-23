@@ -11,17 +11,44 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
-from sympy import isprime
 from tokenizers import Regex, normalizers
 from transformers import AutoTokenizer
 
 from edama_ft.schema import EngramHyperConfig
 
 
+def _is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n == p:
+            return True
+        if n % p == 0:
+            return False
+    d = n - 1
+    s = 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if a >= n:
+            continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
 def _find_next_prime(start: int, seen: set[int]) -> int:
     candidate = start + 1
     while True:
-        if isprime(candidate) and candidate not in seen:
+        if _is_prime(candidate) and candidate not in seen:
             return candidate
         candidate += 1
 
@@ -275,6 +302,22 @@ class EdamaEngramLayer(nn.Module):
         self.uni_proj = nn.Linear(self.uni_dim, engram_dim, bias=False)
         nn.init.zeros_(self.uni_proj.weight)
 
+    def _ensure_device(self, device: torch.device) -> None:
+        if self.key_proj.weight.device == device and self.hasher.lookup_table.device == device:
+            return
+        self.hasher.to(device)
+        self.key_proj.to(device=device)
+        self.value_proj.to(device=device)
+        self.key_norm.to(device=device)
+        self.query_norm.to(device=device)
+        self.short_conv.to(device=device)
+        self.uni_proj.to(device=device)
+        self.output_scale.data = self.output_scale.data.to(device=device, dtype=torch.float32)
+        self.attn_scale.data = self.attn_scale.data.to(device=device, dtype=torch.float32)
+        if not self.multi_head_embedding.cpu_offload:
+            self.multi_head_embedding.to(device=device)
+            self.uni_embed.to(device=device)
+
     def compute_embeddings(
         self,
         raw_ids: torch.Tensor,
@@ -285,10 +328,10 @@ class EdamaEngramLayer(nn.Module):
         clamped = raw_ids.clamp(min=0, max=self.hasher.lookup_table.numel() - 1)
         comp_ids = self.hasher.lookup_table[clamped.to(self.hasher.lookup_table.device)].to(self.uni_embed.weight.device)
         uni_raw = self.uni_embed(comp_ids).to(
-            device=raw_ids.device,
+            device=self.uni_proj.weight.device,
             dtype=self.uni_proj.weight.dtype,
         )
-        embeds = embeds.to(dtype=uni_raw.dtype) + self.uni_proj(uni_raw)
+        embeds = embeds.to(device=self.uni_proj.weight.device, dtype=uni_raw.dtype) + self.uni_proj(uni_raw)
         return embeds, hashes, new_prev
 
     def forward(
@@ -298,6 +341,7 @@ class EdamaEngramLayer(nn.Module):
         session: EngramSessionState | None = None,
         use_session: bool = False,
     ) -> torch.Tensor:
+        self._ensure_device(hidden_states.device)
         use_prev = use_session and session is not None and raw_ids.shape[1] == 1
         prev_tok = session.prev_compressed.get(self.layer_id) if use_prev else None
         prev_conv = session.conv_states.get(self.layer_id) if use_prev else None

@@ -19,8 +19,10 @@ from edama_ft.compact_moe import Int4NemotronHExperts, dequantize_int4_per_group
 from edama_ft.ternary_moe import TernaryNemotronHExperts, dequantize_ternary_q2
 from edama_ft.w4a8_moe import W4A8NemotronHExperts
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_CSRC_PATH = _REPO_ROOT / "csrc" / "edama_cpu_moe.cpp"
+_PKG_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PKG_DIR.parents[1]
+_PKG_CSRC_PATH = _PKG_DIR / "csrc" / "edama_cpu_moe.cpp"
+_CSRC_PATH = _PKG_CSRC_PATH if _PKG_CSRC_PATH.is_file() else (_REPO_ROOT / "csrc" / "edama_cpu_moe.cpp")
 _RUST_DIR = _REPO_ROOT / "rust_cpu_moe"
 _CACHE_DIR = Path.home() / ".cache" / "edama-studio"
 

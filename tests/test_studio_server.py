@@ -269,3 +269,62 @@ def test_studio_server_end_to_end(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_is_prime_and_engram_self_healing_offload() -> None:
+    from edama_ft.engram import _find_next_prime, _is_prime
+    from edama_studio import cpu_moe, server
+
+    def _trial_is_prime(n: int) -> bool:
+        if n < 2:
+            return False
+        if n in (2, 3):
+            return True
+        if n % 2 == 0 or n % 3 == 0:
+            return False
+        d = 5
+        while d * d <= n:
+            if n % d == 0 or n % (d + 2) == 0:
+                return False
+            d += 6
+        return True
+
+    for n in range(0, 5001):
+        assert _is_prime(n) == _trial_is_prime(n), f"primality mismatch at {n}"
+    assert _find_next_prime(131071, set()) == 131101
+
+    tok = _TinyTok()
+    ecfg = EngramHyperConfig(
+        tokenizer_name_or_path="tiny",
+        layer_ids=(1,),
+        hidden_size=64,
+        max_ngram_size=3,
+        n_embed_per_ngram=16,
+        n_head_per_ngram=4,
+        engram_vocab_size=(128, 128),
+        kernel_size=4,
+        pad_id=0,
+        vocab_size=len(tok),
+    )
+    sidecar = EdamaEngramSidecar.from_tokenizer(ecfg, tokenizer=tok, cpu_offload=True)
+    # Call forward without move_to_device; verifies self-healing device alignment works.
+    hidden = torch.randn(1, 3, 64, dtype=torch.float32)
+    raw_ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    out = sidecar.layers["1"](hidden, raw_ids, session=None, use_session=False)
+    assert out.shape == hidden.shape
+    assert sidecar.layers["1"].multi_head_embedding.embedding.weight.device.type == "cpu"
+
+    if torch.cuda.is_available():
+        sidecar_cuda = EdamaEngramSidecar.from_tokenizer(ecfg, tokenizer=tok, cpu_offload=True)
+        h_cuda = hidden.to("cuda:0")
+        ids_cuda = raw_ids.to("cuda:0")
+        out_cuda = sidecar_cuda.layers["1"](h_cuda, ids_cuda, session=None, use_session=False)
+        assert out_cuda.device.type == "cuda"
+        assert sidecar_cuda.layers["1"].multi_head_embedding.embedding.weight.device.type == "cpu"
+
+    pkg_dir = Path(server.__file__).resolve().parent
+    assert (pkg_dir / "csrc" / "edama_cpu_moe.cpp").is_file()
+    assert cpu_moe._CSRC_PATH == (pkg_dir / "csrc" / "edama_cpu_moe.cpp")
+    for doc_name, doc_path in server._DOCS_ALLOWLIST.items():
+        assert doc_path == (pkg_dir / "docs" / doc_name)
+        assert doc_path.is_file()
