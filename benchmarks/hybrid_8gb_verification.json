@@ -1,0 +1,55 @@
+{
+  "model_repo": "StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary",
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "cuda_visible_devices": "1",
+  "hard_cap_gib": 8.0,
+  "vram_budget_gib": 7.2,
+  "headroom_gib": 2.2,
+  "engram_attached": true,
+  "engram_cpu_offload": true,
+  "load_seconds": 76.66,
+  "ternary_moe_info": {
+    "mode": "ternary_q2_moe",
+    "format_version": "edama_ternary_q2_v1",
+    "group_size": 64,
+    "values": [
+      -1,
+      0,
+      1
+    ],
+    "compute_dtype": "bfloat16",
+    "effective_budget_gib": 7.2,
+    "headroom_gib": 2.2,
+    "non_expert_gib": 3.4595855474472046,
+    "per_moe_layer_gib": 0.33453369140625,
+    "gpu_moe_layers": 4,
+    "cpu_moe_layers": 19,
+    "total_moe_layers": 23
+  },
+  "hybrid_backend": "cpp17+avx2+fma+multithread",
+  "has_avx2_fma": true,
+  "has_multithread": true,
+  "max_cpu_batch_tokens": 1024,
+  "legacy_pytorch_offload": {
+    "tokens": 15,
+    "ttft_seconds": 1.589,
+    "wall_seconds": 3.913,
+    "tok_per_s": 3.83,
+    "decode_tok_per_s": 6.02,
+    "peak_alloc_gib": 5.175,
+    "peak_reserved_gib": 5.221,
+    "reply": "雨の夜、温かいお茶を飲みながら、私は静かに自分を見つめる。"
+  },
+  "native_cpu_simd_hybrid": {
+    "tokens": 15,
+    "ttft_seconds": 0.826,
+    "wall_seconds": 1.652,
+    "tok_per_s": 9.08,
+    "decode_tok_per_s": 16.93,
+    "peak_alloc_gib": 5.1,
+    "peak_reserved_gib": 5.221,
+    "reply": "雨の夜、温かいお茶を飲みながら、私は静かに自分を見つめる。"
+  },
+  "decode_speedup_x": 2.37,
+  "openai_sse_sample": "雨の中で、どうぞ本を見つけてください。"
+}

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edama-studio"
+version = "0.1.0"
+description = "Hybrid GPU + CPU-SIMD MoE inference engine, OpenAI-compatible server, and Japanese novel & character roleplay studio with Looped LoRA and EngramEdit support for edama-petit-0.1-31b-a3b."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=5.27.0,<5.40.0",
+    "peft>=0.22.0",
+    "accelerate>=1.4.0",
+    "safetensors>=0.5.0",
+    "huggingface_hub>=1.0.0",
+    "einops>=0.8.0",
+    "numpy",
+]
+
+[project.optional-dependencies]
+neon = ["google-genai>=1.0.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+edama-studio = "edama_studio.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+edama_studio = ["static/*", "assets/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

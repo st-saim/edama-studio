@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Edama Studio | 日本語小説・キャラクターRP専用スタジオ</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">E</div>
+      <div>
+        <div class="brand-title">Edama Studio</div>
+        <div class="brand-sub">Hybrid GPU + CPU-SIMD MoE / Engram / Looped LoRA</div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="ワークスペース">
+      <button class="tab active" data-tab="novel" role="tab" aria-selected="true">小説執筆スタジオ</button>
+      <button class="tab" data-tab="rp" role="tab" aria-selected="false">キャラRP・Engramスタジオ</button>
+      <button class="tab" data-tab="engine" role="tab" aria-selected="false">エンジン設定・OpenAI API</button>
+    </nav>
+
+    <div class="telemetry">
+      <span id="state-pill" class="pill pill-muted">未ロード</span>
+      <span id="backend-pill" class="pill pill-outline">CPU-MoE 待機中</span>
+      <div class="vram-meter" title="GPU VRAM 使用状況">
+        <div class="vram-label"><span id="vram-text">VRAM 0.0 / 0.0 GiB</span> <span id="tps-text"></span></div>
+        <div class="vram-track"><div id="vram-fill" class="vram-fill"></div></div>
+      </div>
+    </div>
+  </header>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <main class="workspace">
+    <!-- TAB 1: NOVEL WRITING STUDIO -->
+    <section id="tab-novel" class="tab-panel active">
+      <div class="split-novel">
+        <aside class="rail">
+          <div class="card">
+            <h2 class="section-title accent-novel">小説執筆コントロール</h2>
+            <p class="hint">日本語プロット構成（&lt;think&gt;）を確認・修正してから本文を執筆でき、連作時の反復も抑えます。</p>
+            <label class="label" for="novel-template">ジャンル・テンプレート</label>
+            <div id="novel-template-bar" class="chip-grid"></div>
+
+            <label class="label" for="novel-system">執筆スタイル指示（system）</label>
+            <textarea id="novel-system" rows="3"></textarea>
+
+            <label class="label" for="novel-prompt">場面・展開の指示</label>
+            <textarea id="novel-prompt" rows="4" placeholder="舞台・視点・登場人物・描きたい情景を入力します。"></textarea>
+
+            <div class="grid-3">
+              <div>
+                <label class="label" for="novel-temp">temperature</label>
+                <input id="novel-temp" type="number" step="0.05" min="0" max="2" value="0.72" />
+              </div>
+              <div>
+                <label class="label" for="novel-rep">反復抑制</label>
+                <input id="novel-rep" type="number" step="0.01" min="1.0" max="1.3" value="1.08" />
+              </div>
+              <div>
+                <label class="label" for="novel-max">最大トークン</label>
+                <input id="novel-max" type="number" step="64" min="128" max="4096" value="640" />
+              </div>
+            </div>
+
+            <div class="btn-stack">
+              <button id="btn-novel-plan" class="btn btn-novel-outline">1. プロット構成を生成</button>
+              <button id="btn-novel-write-plot" class="btn btn-novel">2. この構成で本文を執筆</button>
+              <div class="btn-row">
+                <button id="btn-novel-write-direct" class="btn btn-ghost">直接執筆</button>
+                <button id="btn-novel-continue" class="btn btn-ghost">続きを執筆</button>
+                <button id="btn-novel-abort" class="btn btn-danger hidden">停止</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row-between">
+              <h3 class="card-title">編集可能なプロット（&lt;think&gt;）</h3>
+              <button id="btn-novel-clear-plot" class="btn-link">クリア</button>
+            </div>
+            <textarea id="novel-plot" rows="8" class="mono-sm" placeholder="「1. プロット構成を生成」を押すとここに日本語構成案が入ります。自由に書き換えてから執筆できます。"></textarea>
+          </div>
+        </aside>
+
+        <section class="sheet-col">
+          <div class="sheet-toolbar">
+            <div class="row-gap">
+              <strong id="novel-title-label">原稿用紙ビュー</strong>
+              <span id="novel-char-count" class="muted">0 文字</span>
+              <span id="novel-chapter-count" class="muted">0 章</span>
+            </div>
+            <div class="row-gap">
+              <button id="btn-toggle-vertical" class="btn btn-ghost btn-sm">縦書き表示</button>
+              <button id="btn-novel-export-md" class="btn btn-ghost btn-sm">Markdown 保存</button>
+              <button id="btn-novel-export-txt" class="btn btn-ghost btn-sm">TXT 保存</button>
+              <button id="btn-novel-reset" class="btn btn-ghost btn-sm">新規原稿</button>
+            </div>
+          </div>
+
+          <article id="novel-manuscript" class="manuscript">
+            <div id="novel-empty" class="empty-state">
+              <img src="/assets/hero_novel_ja.png" alt="日本語小説特化" class="empty-hero" />
+              <p>右上の「エンジン設定」でモデルを読み込むか、左のテンプレートから場面指示を入力して執筆を始められます。</p>
+            </div>
+            <div id="novel-chapters"></div>
+            <div id="novel-stream" class="chapter-body streaming hidden"></div>
+          </article>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 2: CHARACTER RP & ENGRAM STUDIO -->
+    <section id="tab-rp" class="tab-panel">
+      <div class="split-rp">
+        <aside class="rail">
+          <div class="card">
+            <div class="row-between">
+              <h2 class="section-title accent-rp">キャラクター管理</h2>
+              <button id="btn-open-howto" class="btn-link">AI質問カード</button>
+            </div>
+            <label class="label" for="rp-char-select">保存済みキャラクター</label>
+            <select id="rp-char-select">
+              <option value="">（カスタム設定）</option>
+            </select>
+
+            <label class="label" for="rp-slug">キャラ識別子（英数字）</label>
+            <input id="rp-slug" type="text" value="my_character" />
+
+            <label class="label" for="rp-system">system プロンプト</label>
+            <textarea id="rp-system" rows="4">あなたは自由な設定のオリジナルキャラクターです。一人称は「私」、落ち着いた敬語混じりで、ときどき軽い冗談を交えて会話してください。</textarea>
+
+            <div class="grid-2">
+              <div>
+                <label class="label" for="rp-lora-path">LoRA / Looped LoRA パス</label>
+                <input id="rp-lora-path" type="text" placeholder="任意（例: ./lora）" />
+              </div>
+              <div>
+                <label class="label" for="rp-engram-path">Engram パス</label>
+                <input id="rp-engram-path" type="text" placeholder="任意（例: ./engram）" />
+              </div>
+            </div>
+            <button id="btn-rp-apply-adapters" class="btn btn-rp-outline full">アダプタを即時切替（ベース再読込なし）</button>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">3 ファイル一括インポート</h3>
+            <p class="hint"><code>character_profile.json</code>・<code>char_dialogues.jsonl</code>・<code>char_lore.json</code>（CSV/Markdown 台本も可）をまとめて読み込めます。</p>
+            <input id="rp-file-input" type="file" multiple accept=".json,.jsonl,.csv,.tsv,.md,.txt" />
+            <button id="btn-rp-import" class="btn btn-ghost full">変換・品質チェックを実行</button>
+            <pre id="rp-import-report" class="log-box hidden"></pre>
+            <div class="btn-row mt-sm">
+              <button id="btn-rp-train-lora" class="btn btn-ghost btn-sm">Looped LoRA 学習を開始</button>
+              <button id="btn-rp-check-jobs" class="btn btn-ghost btn-sm">学習ログ</button>
+            </div>
+            <pre id="rp-job-log" class="log-box hidden"></pre>
+          </div>
+        </aside>
+
+        <section class="chat-col">
+          <div class="sheet-toolbar">
+            <div class="row-gap">
+              <strong>キャラクター対話</strong>
+              <label class="check-inline"><input id="rp-thinking" type="checkbox" /> 内心思考（&lt;think&gt;）</label>
+            </div>
+            <div class="row-gap">
+              <label class="inline-num">temp <input id="rp-temp" type="number" step="0.05" min="0" max="2" value="0.7" /></label>
+              <label class="inline-num">最大 <input id="rp-max" type="number" step="32" min="64" max="2048" value="280" /></label>
+              <button id="btn-rp-retry" class="btn btn-ghost btn-sm">再生成</button>
+              <button id="btn-rp-clear" class="btn btn-ghost btn-sm">履歴クリア</button>
+            </div>
+          </div>
+
+          <div id="rp-messages" class="chat-scroll">
+            <div id="rp-empty" class="empty-state">
+              <img src="/assets/hero_rp_character_kit_ja.png" alt="日本語ロールプレイ特化" class="empty-hero" />
+              <p>モデル本体と未編集 Engram に特定キャラの固定はありません。左の設定を書き換えるか 3 ファイルを読み込んで会話を始められます。</p>
+            </div>
+          </div>
+
+          <div class="chat-composer">
+            <textarea id="rp-input" rows="2" placeholder="セリフや行動を入力して Enter（Shift+Enter で改行）"></textarea>
+            <div class="composer-actions">
+              <button id="btn-rp-send" class="btn btn-rp">送信</button>
+              <button id="btn-rp-abort" class="btn btn-danger hidden">停止</button>
+            </div>
+          </div>
+        </section>
+
+        <aside class="rail">
+          <div class="card">
+            <h2 class="section-title accent-rp">EngramEdit ライブ記憶定着</h2>
+            <p class="hint">会話で決まった口癖や固有名詞を未編集 Engram へ書き込みます。<code>--lora</code> 装着時は自動で <code>steps=30 / lr=0.02</code> と最良 NLL ロールバックが働きます。</p>
+
+            <label class="label" for="engram-base-dir">編集元（未編集 edama-rp-engram）</label>
+            <input id="engram-base-dir" type="text" placeholder="自動検出（同梱アダプタ）" />
+
+            <label class="label" for="engram-out-name">保存名</label>
+            <input id="engram-out-name" type="text" value="custom_engram" />
+
+            <label class="label" for="engram-lore-json">記憶 JSON（edits / eval_paraphrases / unrelated_controls）</label>
+            <textarea id="engram-lore-json" rows="12" class="mono-sm"></textarea>
+
+            <div class="grid-2">
+              <div>
+                <label class="label" for="engram-steps">steps（空で自動）</label>
+                <input id="engram-steps" type="number" min="1" max="200" placeholder="自動" />
+              </div>
+              <div>
+                <label class="label" for="engram-lr">lr（空で自動）</label>
+                <input id="engram-lr" type="number" step="0.005" min="0.001" max="0.2" placeholder="自動" />
+              </div>
+            </div>
+            <button id="btn-engram-edit" class="btn btn-rp full">未編集 Engram に記憶を書き込む</button>
+            <pre id="engram-report" class="log-box hidden"></pre>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 3: ENGINE & OPENAI API -->
+    <section id="tab-engine" class="tab-panel">
+      <div class="engine-grid">
+        <div class="card">
+          <h2 class="section-title">モデル選択と VRAM 配分</h2>
+          <p class="hint">非 Expert 層（3.46 GiB）だけを GPU に常駐し、オフロードした MoE 層は C++/Rust ネイティブ SIMD カーネルで CPU RAM 上から直接計算します。</p>
+
+          <div id="preset-grid" class="preset-grid"></div>
+
+          <div class="grid-2 mt-md">
+            <div>
+              <label class="label" for="eng-model-id">モデル ID またはローカルディレクトリ</label>
+              <input id="eng-model-id" type="text" value="StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary" />
+            </div>
+            <div>
+              <label class="label" for="eng-vram-tier">VRAM バジェット</label>
+              <select id="eng-vram-tier"></select>
+            </div>
+          </div>
+
+          <div class="grid-3 mt-sm">
+            <div>
+              <label class="label" for="eng-lora">初期 LoRA パス（任意）</label>
+              <input id="eng-lora" type="text" placeholder="./my_char_lora" />
+            </div>
+            <div>
+              <label class="label" for="eng-engram">初期 Engram パス（任意）</label>
+              <input id="eng-engram" type="text" placeholder="./adapters/edama-rp-engram" />
+            </div>
+            <div>
+              <label class="label" for="eng-threads">CPU-MoE スレッド数</label>
+              <input id="eng-threads" type="number" min="1" max="128" placeholder="自動" />
+            </div>
+          </div>
+
+          <div class="row-gap mt-md">
+            <label class="check-inline"><input id="eng-cpu-only" type="checkbox" /> CPU のみで実行</label>
+            <label class="check-inline"><input id="eng-offload-engram" type="checkbox" checked /> Engram を CPU RAM に置く</label>
+          </div>
+
+          <div class="row-gap mt-md">
+            <button id="btn-eng-load" class="btn btn-rp">モデルを読み込む</button>
+            <button id="btn-eng-unload" class="btn btn-ghost">アンロード</button>
+            <button id="btn-eng-refresh" class="btn btn-ghost">状態更新</button>
+          </div>
+          <pre id="eng-status-json" class="log-box mt-md"></pre>
+        </div>
+
+        <div class="stack-col">
+          <div class="card">
+            <h3 class="card-title">52 層ハイブリッド配置マップ</h3>
+            <p class="hint">青緑は Mamba-2、濃紺は Attention、朱は GPU 常駐 MoE、琥珀は CPU-SIMD MoE、枠付きは Engram フック装着層です。</p>
+            <div class="legend">
+              <span><i class="swatch sw-mamba"></i>Mamba-2</span>
+              <span><i class="swatch sw-attn"></i>Attention</span>
+              <span><i class="swatch sw-gpu"></i>MoE GPU</span>
+              <span><i class="swatch sw-cpu"></i>MoE CPU-SIMD</span>
+              <span><i class="swatch sw-engram"></i>Engram Hook</span>
+            </div>
+            <div id="layer-map" class="layer-map"></div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">OpenAI 互換 API（SillyTavern / OpenWebUI 連携）</h3>
+            <p class="hint">次のベース URL を設定するだけで、外部クライアントからハイブリッド推論・<code>Looped LoRA</code>・<code>Engram</code> 付きの <code>/v1/chat/completions</code> がそのまま使えます。</p>
+            <label class="label">Base URL</label>
+            <pre id="api-base-url" class="code-box"></pre>
+            <label class="label">curl ストリーミング例</label>
+            <pre id="api-curl-box" class="code-box"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- HOW-TO MODAL -->
+  <div id="howto-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="howto-title">
+    <div class="modal-card">
+      <div class="row-between">
+        <h2 id="howto-title" class="section-title">AI エージェント用 How-To カード</h2>
+        <button id="btn-close-howto" class="btn btn-ghost btn-sm">閉じる</button>
+      </div>
+      <p class="hint">普段使っている AI エージェントに下のプロンプトと <code>AI_AGENT_HOWTO_JA.md</code> を渡すと、3 ラウンドの質問から 3 ファイルを自動生成します。</p>
+      <div class="row-gap mt-sm">
+        <button id="btn-copy-prompt" class="btn btn-rp btn-sm">開始プロンプトをコピー</button>
+        <button id="btn-copy-howto" class="btn btn-ghost btn-sm">AI_AGENT_HOWTO_JA.md 全文をコピー</button>
+      </div>
+      <pre id="howto-preview" class="log-box mt-md modal-scroll"></pre>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

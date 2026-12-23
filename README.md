@@ -1,0 +1,150 @@
+# Edama Studio
+
+<p align="center"><img src="src/edama_studio/assets/hero_novel_ja.png" alt="日本語小説特化" width="49%"> <img src="src/edama_studio/assets/hero_rp_character_kit_ja.png" alt="日本語ロールプレイ特化" width="49%"></p>
+
+`Edama Studio` は、`third-intelligence/edama-petit-0.1-31b-a3b`（52 層 Hybrid Mamba-2 + Attention + 128-expert MoE、総パラメータ 31.2B / 活性 3.2B）向けの、**省 VRAM ハイブリッド推論エンジン + OpenAI 互換サーバー + 日本語小説・キャラクターロールプレイ Web スタジオ** です。
+
+`llama.cpp` や `vLLM` では動かない **外付け条件付きメモリ `EdamaEngramSidecar`（`EngramEdit`）** と **厳密 3 値化モデルの記憶保持を支える `Looped LoRA`（`num_loops=3`）** を、**`6〜8 GiB` 級の単一 GPU VRAM** で動かすために設計しました。外部 Web フレームワーク（FastAPI や Gradio）は使わず、Python 標準ライブラリ `ThreadingHTTPServer` と SSE ストリーミングだけで構成しています。
+
+---
+
+## なぜ 31.2B モデルが 5〜8 GiB VRAM で動くのか
+
+`edama-petit-0.1-31b-a3b` は、総パラメータの **94.08%**（`29.37B`、23 層 × 128 個）がルーテッド MoE Expert で構成されています。
+
+- 常時計算する非 Expert 層（Mamba-2 SSM・Attention・Shared Expert・埋め込み層）は、BF16 フル精度でも実測 **`3.46 GiB`** です。
+- 52 層の大半が定数状態の Mamba-2 層（23 層）であり、Full Attention は 6 層だけのため、文脈を伸ばしても KV キャッシュが増えにくい構造です。
+- 1 トークンごとに発火する Expert は 128 個中 6 個だけです。オフロードした MoE 層は CPU RAM 上に置いたまま **C++17（OpenMP + AVX2/FMA）** または **Rust（常駐スレッドプール）** のネイティブ SIMD カーネルで直接計算し、GPU へは隠れ状態ベクトル（`2688` 次元・約 `5.4 KB`）だけを戻します。
+
+```mermaid
+flowchart LR
+  U["Web Studio / SillyTavern"] -->|"HTTP / SSE (/api/*, /v1/chat/completions)"| S["Edama Studio Server (stdlib)"]
+  S --> R["RuntimeManager (hot-swap LoRA & Engram)"]
+  R --> G["Single GPU (3.46 GiB BF16 + 4 MoE layers + Looped LoRA)"]
+  G -->|"5.4 KB hidden / token"| C["Native CPU-SIMD MoE (19 offloaded layers, 0 B temp VRAM)"]
+  C -->|"5.4 KB delta / token"| G
+  G <-->|"Layer 2 & 16 hooks"| E["EdamaEngramSidecar (560 MB pinned CPU RAM)"]
+```
+
+---
+
+## 実測ベンチマーク（8.0 GiB ハード上限・単一 GPU 1）
+
+実機で `torch.cuda.set_per_process_memory_fraction(8.0 / total_gib, 0)` を先頭で適用し、`StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary`（`moe_gpu=4/23`・`moe_cpu_pinned=19/23`、`EdamaEngramSidecar(cpu_offload=True)` 装着、`max_cpu_batch_tokens=1024`）を計測した結果です（ログは [benchmarks/hybrid_8gb_verification.json](benchmarks/hybrid_8gb_verification.json)）。
+
+- 測定環境は単一 GPU（`NVIDIA RTX PRO 6000 Blackwell Max-Q`, `CUDA_VISIBLE_DEVICES=1`, `8.0 GiB` 上限）、CPU は Ryzen 9 7950X3D（WSL2, `OMP_PROC_BIND=close OMP_PLACES=cores`）、バックエンドは `cpp17+avx2+fma+multithread`（自動既定 8 物理スレッド）、各 1 試行（4 トークンウォームアップ後に 15 トークン生成）です。
+
+| 実行方式 | TTFT（初回応答） | 全体速度 (`wall_tok/s`) | デコード速度 (`decode_tok/s`) | ピーク VRAM (Alloc / Reserved) | 出力一致 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 従来 PyTorch PCIe オフロード | `1.59 s` | `3.83 tok/s` (`3.91 s`) | `6.02 tok/s` | `5.175` / `5.221 GiB` | 基準 |
+| **Native C++17 AVX2/FMA ハイブリッド** | **`0.83 s`** (`1.92×`) | **`9.08 tok/s`** (`2.37×`) | **`16.93 tok/s`** (`2.81×`) | **`5.100`** / **`5.221 GiB`** | 完全一致 |
+
+両方式とも同一シードで `'雨の夜、温かいお茶を飲みながら、私は静かに自分を見つめる。'` を完全一致で出力しました。OpenAI 互換 SSE `/v1/chat/completions` も同じプロセス上で `'雨の中で、どうぞ本を見つけてください。'` をストリーミング返却しています。
+
+- **律速要因と限界。** 19 層の CPU-MoE 単体マイクロベンチマークでは、デフォルト 32 スレッド（SMT + デュアル CCD 跨ぎ）だと `38.59 ms/層` まで悪化し、物理 8 スレッドで `1.38 ms/層`（CUDA 転送込み `26.2 ms/tok`）、16 スレッドピン留めで `1.42 ms/層` が上限でした。そのため自動既定スレッド数は `(cores / 2).clamp(1, 8)` に固定しています。なお上記速度はハイエンドワークステーションのメモリ帯域と Blackwell 非 Expert 層の値を含むため、一般 PC の DDR4/DDR5 環境ではこれより低くなる点に注意してください。
+
+---
+
+## 主な機能
+
+1. **小説執筆スタジオ（`小説執筆スタジオ`）**
+   - ジャンル別テンプレート（純文学・幻想譚・ミステリ・時代小説・ダークファンタジー）を内蔵しています。
+   - **2 段階 `<think>` 構成執筆** により、「1. プロット構成を生成」で出た日本語構成案を人間が編集してから「2. この構成で本文を執筆」できます。
+   - 連作時の冒頭再出力を防ぐ直前本文抜粋コンテキストと `repetition_penalty=1.08`、**縦書き / 横書き切替**、Markdown / TXT 保存に対応しています。
+2. **キャラ RP・Engram スタジオ（`キャラRP・Engramスタジオ`）**
+   - モデル本体と未編集 `adapters/edama-rp-engram/` には特定キャラクターの人格は固定されていません。
+   - `AI_AGENT_HOWTO_JA.md` 開始プロンプトのワンクリックコピーと、AI エージェントが作った 3 ファイル（`character_profile.json`・`char_dialogues.jsonl`・`char_lore.json`、CSV/Markdown 台本可）の一括インポート・品質検査・`Looped LoRA` 学習起動を備えています。
+   - ベース 31B モデルを再読み込みせずに **`LoRA` / `Engram` を即時切替** でき、ライブ `EngramEdit` ボタンで口癖や固有名詞を書き込めます（`--lora` 装着時は自動で `steps=30 / lr=0.02 / lambda_anchor=2.0` と `eval_paraphrases` NLL 最良時点へのロールバックが有効）。
+3. **エンジン設定・OpenAI 互換 API（`エンジン設定・OpenAI API`）**
+   - 6 種類の `StudioYebisu-ship-it` プリセット、VRAM バジェット選択（`6 GiB` / `8 GiB` / `12 GiB` / `16 GiB` / `24 GiB` / `自動`）、52 層ハイブリッド配置マップ（`linear_attention` / `full_attention` / `moe` GPU / `moe` CPU-SIMD / Engram Hook）を表示します。
+   - SillyTavern や OpenWebUI からそのまま接続できる `/v1/models` と `/v1/chat/completions`（`stream: true` SSE・`reasoning_content`・`repetition_penalty` 対応）を提供します。
+
+---
+
+## クイックスタート
+
+### 1. インストール
+
+Linux / WSL2 / Google Colab（`g++` OpenMP + AVX2 自動ビルド）または Windows（`cargo` があれば `rust_cpu_moe` の常駐スレッドプール DLL を自動ビルド）で動作します。ネイティブコンパイラがない環境では純 PyTorch フォールバックで動作します。
+
+```bash
+git clone https://github.com/yebisu0529-ship-it/edama-studio.git
+cd edama-studio
+pip install -e .
+```
+
+Gemini 4 Neon でのキャラ会話合成スクリプトも使う場合は `pip install -e ".[neon]"` を実行します。
+
+### 2. 起動
+
+8 GiB GPU で厳密 3 値化モデルを自動プリロードしてブラウザを開く例です。
+
+```bash
+edama-studio --preload rp-ternary --vram-budget-gib 7.3 --open-browser
+```
+
+起動後にブラウザで `http://127.0.0.1:7860` を開きます。OpenAI 互換 API のベース URL は `http://127.0.0.1:7860/v1` です。
+
+- 複数 GPU 環境では `--gpu <番号>` で **必ず単一 GPU** を指定します（マルチ GPU 分散は使用しません）。
+- GPU を使わず確認したい場合は `--cpu-only` を指定します。
+- ネイティブ CPU-MoE バックエンドを明示切替したい場合は環境変数 `EDAMA_CPU_MOE_BACKEND=cpp|rust|pytorch` を指定します。
+
+### 3. SillyTavern / OpenAI Python SDK からの接続
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:7860/v1", api_key="EMPTY")
+stream = client.chat.completions.create(
+    model="edama-studio",
+    stream=True,
+    messages=[
+        {"role": "system", "content": "あなたは自由な設定のオリジナルキャラクターです。"},
+        {"role": "user", "content": "雨の夜ですね。少しお話ししませんか？"},
+    ],
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta.content
+    if delta:
+        print(delta, end="", flush=True)
+```
+
+---
+
+## 対応モデル（Hugging Face `StudioYebisu-ship-it`）
+
+| モデル | リポジトリ | 形式 | Edama Studio 内蔵エンジン |
+| --- | --- | --- | --- |
+| ロールプレイ 厳密3値化（推奨） | [`edama-petit-0.1-31b-a3b-roleplay-ja-ternary`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary) | `Q2_0 {-1,0,+1}` (12.2 GiB) | 対応（Engram + Looped LoRA） |
+| ロールプレイ `W4A8` | [`edama-petit-0.1-31b-a3b-roleplay-ja-w4a8`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-w4a8) | Group-64 INT4 × FP8/INT8 (19.0 GiB) | 対応（Engram + Looped LoRA） |
+| ロールプレイ BF16 + キット | [`edama-petit-0.1-31b-a3b-roleplay-character-lora-kit-ja`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-character-lora-kit-ja) | BF16 (59.6 GiB) | 対応（低VRAM時は自動INT4化） |
+| 日本語小説 BF16 | [`edama-petit-0.1-31b-a3b-novel-ja`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja) | BF16 (58.3 GiB) | 対応（低VRAM時は自動INT4化） |
+| ロールプレイ GGUF バンドル | [`edama-petit-0.1-31b-a3b-roleplay-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-gguf) | `TQ2_0`/`MXFP4_MOE`/`Q4_0`/`Q8_0` | 外部 `llama.cpp` 用 |
+| 日本語小説 GGUF `Q8_0` | [`edama-petit-0.1-31b-a3b-novel-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-gguf) | `Q8_0` (30.9 GiB) | 外部 `llama.cpp` 用 |
+
+---
+
+## ディレクトリ構成
+
+- `csrc/edama_cpu_moe.cpp` は OpenMP + AVX2/FMA 対応の C++17 CPU-MoE カーネルです（Linux / WSL2 / macOS / Colab 向け）。
+- `rust_cpu_moe/` は外部クレート依存ゼロ・常駐スレッドプール搭載の Rust `cdylib` カーネルです（Windows `cargo` 向け）。
+- `src/edama_studio/` はハイブリッドパッチ (`cpu_moe.py`)、ランタイム状態管理 (`runtime.py`)、ストリーミング生成 (`generation.py`)、ゼロ依存 HTTP/SSE サーバー (`server.py`)、および Warm-Paper UI (`static/`) を収めています。
+- `src/edama_ft/` は `EdamaEngramSidecar`、`EngramEdit`、`Looped LoRA`、3 値化 / W4A8 / INT4 ローダー、キャラクターデータセット変換のランタイム群です。
+- `AI_AGENT_HOWTO_JA.md` と `CHARACTER_GUIDE_JA.md` はオリジナルキャラクター作成ガイド、`examples/` はサンプルデータです。
+
+---
+
+## テスト
+
+```bash
+CUDA_VISIBLE_DEVICES="" pytest -v tests/test_cpu_moe_kernel.py tests/test_studio_server.py
+```
+
+- WSL2 上の C++17 OpenMP + AVX2/FMA 一致テスト・ハイブリッド autograd 保持テスト・Studio HTTP/SSE E2E テストは **`6 passed, 1 warning in 7.40s`** で通過しました。
+- Windows 上の Rust DLL ビルド（`cargo build --release --offline`）は **`1.63s`** で完了し、Ternary と W4A8 の解析値一致テストを通過しました。
+
+---
+
+## ライセンス
+
+Apache-2.0（[LICENSE](LICENSE)）。ベースモデル `third-intelligence/edama-petit-0.1-31b-a3b` のライセンス（Apache-2.0）に準拠しています。本リポジトリには学習データセットやモデル重みは含みません。

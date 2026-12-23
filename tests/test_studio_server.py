@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+import json
+import threading
+import urllib.request
+from pathlib import Path
+
+import torch
+from transformers import NemotronHConfig, NemotronHForCausalLM
+
+from edama_ft.engram import EdamaEngramSidecar
+from edama_ft.schema import EngramHyperConfig
+from edama_studio.generation import ThinkContentSplitter
+from edama_studio.runtime import RuntimeManager
+from edama_studio.server import create_studio_server
+
+
+class _TinyTok:
+    def __init__(self) -> None:
+        base = ["<|padding|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "\n", " "]
+        chars = list(
+            "systemuserassistantYouareedama"
+            "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"
+            "がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゃゅょっー"
+            "私あなた雨夜星図紅茶琥珀堂東京日本水化学式H2O蒼葉セリナ口癖真鍮星辰儀、。！？「」『』0123456789"
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:.,()-/"
+        )
+        seen: list[str] = []
+        for t in base + chars:
+            if t not in seen:
+                seen.append(t)
+        self.tokens = seen
+        self.tok2id = {t: i for i, t in enumerate(seen)}
+        self.pad_token_id = 0
+        self.eos_token_id = 3
+        self.chat_template = None
+
+    def __len__(self) -> int:
+        return len(self.tokens)
+
+    def convert_ids_to_tokens(self, tid: int) -> str:
+        return self.tokens[tid]
+
+    def convert_tokens_to_ids(self, tok: str) -> int:
+        return self.tok2id.get(tok, 1)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        ids: list[int] = []
+        pos = 0
+        specials = ["<|padding|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+        while pos < len(text):
+            matched = None
+            for sp in specials:
+                if text.startswith(sp, pos):
+                    matched = sp
+                    break
+            if matched is not None:
+                ids.append(self.tok2id[matched])
+                pos += len(matched)
+                continue
+            ids.append(self.tok2id.get(text[pos], 1))
+            pos += 1
+        return ids
+
+    def decode(self, ids, skip_special_tokens: bool = False) -> str:
+        if isinstance(ids, torch.Tensor):
+            ids = ids.tolist()
+        if isinstance(ids, int):
+            ids = [ids]
+        out = []
+        for i in ids:
+            t = self.tokens[int(i)]
+            if skip_special_tokens and t.startswith("<|") and t.endswith("|>"):
+                continue
+            out.append(t)
+        return "".join(out)
+
+    def __call__(self, text: str, return_tensors: str = "pt", add_special_tokens: bool = False):
+        ids = self.encode(text, add_special_tokens=add_special_tokens)
+        return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+    def save_pretrained(self, out_dir) -> None:
+        p = Path(out_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+
+
+def _tiny_model(vocab_size: int) -> NemotronHForCausalLM:
+    cfg = NemotronHConfig(
+        vocab_size=vocab_size,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=5,
+        layers_block_type=["mamba", "moe", "attention", "moe", "moe"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        mamba_num_heads=4,
+        mamba_head_dim=32,
+        n_groups=2,
+        ssm_state_size=16,
+        expand=2,
+        chunk_size=16,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=128,
+        n_shared_experts=1,
+        mlp_hidden_act="relu2",
+        experts_implementation="eager",
+    )
+    torch.manual_seed(17)
+    return NemotronHForCausalLM(cfg).to(dtype=torch.float32)
+
+
+def test_think_content_splitter_boundaries() -> None:
+    sp = ThinkContentSplitter(start_in_think=True)
+    evs = []
+    for ch in ("プロット", "案</th", "ink>\n\n", "本文で", "す。<|im_", "end|>"):
+        evs.extend(sp.feed(ch))
+    evs.extend(sp.flush())
+    think = "".join(t for k, t in evs if k == "think_delta")
+    content = "".join(t for k, t in evs if k == "content_delta")
+    assert think == "プロット案"
+    assert content == "本文です。"
+
+
+def test_studio_server_end_to_end(tmp_path: Path) -> None:
+    tok = _TinyTok()
+    model = _tiny_model(len(tok))
+    ecfg = EngramHyperConfig(
+        tokenizer_name_or_path="tiny",
+        layer_ids=(1, 3),
+        hidden_size=64,
+        max_ngram_size=3,
+        n_embed_per_ngram=16,
+        n_head_per_ngram=4,
+        engram_vocab_size=(128, 128),
+        kernel_size=4,
+        pad_id=0,
+        vocab_size=len(tok),
+    )
+    sidecar = EdamaEngramSidecar.from_tokenizer(ecfg, tokenizer=tok, cpu_offload=False)
+    base_engram_dir = tmp_path / "base_engram"
+    sidecar.save_pretrained(base_engram_dir, dtype=torch.float32)
+
+    mgr = RuntimeManager(work_dir=tmp_path / "studio_work")
+    mgr.attach_preloaded_model(model, tok, model_id="tiny-edama", sidecar=sidecar, engram_path=str(base_engram_dir))
+    srv = create_studio_server(mgr, host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+        assert "Edama Studio" in html
+
+        howto = urllib.request.urlopen(f"{base}/api/docs/AI_AGENT_HOWTO_JA.md").read().decode("utf-8")
+        assert "ラウンド 1" in howto
+
+        status = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
+        assert status["state"] == "ready"
+        assert len(status["layer_map"]) == 5
+        assert status["layer_map"][1]["engram_hook"] is True
+
+        presets = json.loads(urllib.request.urlopen(f"{base}/api/presets").read().decode("utf-8"))
+        assert len(presets["models"]) == 6
+
+        def _post_json(path: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            return json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+
+        def _post_sse(path: str, payload: dict) -> list[str]:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            raw = urllib.request.urlopen(req).read().decode("utf-8")
+            return [ln[6:] for ln in raw.splitlines() if ln.startswith("data: ")]
+
+        oai_models = json.loads(urllib.request.urlopen(f"{base}/v1/models").read().decode("utf-8"))
+        assert any(m["id"] == "tiny-edama" for m in oai_models["data"])
+
+        oai_sync = _post_json(
+            "/v1/chat/completions",
+            {
+                "model": "tiny-edama",
+                "stream": False,
+                "max_tokens": 6,
+                "messages": [{"role": "user", "content": "あいう"}],
+            },
+        )
+        assert oai_sync["object"] == "chat.completion"
+        assert oai_sync["choices"][0]["message"]["role"] == "assistant"
+        assert oai_sync["usage"]["completion_tokens"] >= 1
+
+        oai_sse = _post_sse(
+            "/v1/chat/completions",
+            {
+                "model": "tiny-edama",
+                "stream": True,
+                "max_tokens": 6,
+                "messages": [{"role": "user", "content": "あいう"}],
+            },
+        )
+        assert oai_sse[-1] == "[DONE]"
+        assert json.loads(oai_sse[0])["object"] == "chat.completion.chunk"
+
+        novel_sse = _post_sse(
+            "/api/novel/write",
+            {
+                "system": "私",
+                "prompt": "雨の夜",
+                "plot": "構成案",
+                "previous_chapters": ["前の文章"],
+                "max_tokens": 6,
+                "repetition_penalty": 1.08,
+            },
+        )
+        assert json.loads(novel_sse[-1])["type"] == "done"
+
+        edit_res = _post_json(
+            "/api/rp/engram-edit",
+            {
+                "base_engram_dir": str(base_engram_dir),
+                "output_name": "test_char_engram",
+                "steps": 4,
+                "lr": 0.05,
+                "lambda_anchor": 0.1,
+                "lore_data": {
+                    "edits": [{"system": "私", "prompt": "口癖", "answer": "東京"}],
+                    "eval_paraphrases": [{"system": "私", "prompt": "口癖", "answer": "東京"}],
+                    "unrelated_controls": [{"system": "一般", "prompt": "日本", "answer": "東京"}],
+                },
+            },
+        )
+        assert Path(edit_res["output_dir"]).is_dir()
+        assert "best_step" in edit_res["report"]
+        assert "rolled_back" in edit_res["report"]
+
+        # Hot-swap back to base_engram_dir without reloading model
+        swap_res = _post_json("/api/adapters", {"lora_path": "", "engram_path": str(base_engram_dir)})
+        assert swap_res["engram_path"] == str(base_engram_dir)
+
+        examples_dir = Path(__file__).resolve().parents[1] / "examples"
+        imp_res = _post_json(
+            "/api/characters/import",
+            {
+                "slug": "selina_test",
+                "files": [
+                    {
+                        "name": "character_profile_template.json",
+                        "content": (examples_dir / "character_profile_template.json").read_text(encoding="utf-8"),
+                    },
+                    {
+                        "name": "sample_character_dialogues.csv",
+                        "content": (examples_dir / "sample_character_dialogues.csv").read_text(encoding="utf-8"),
+                    },
+                ],
+            },
+        )
+        assert imp_res["dataset_report"]["train_count"] >= 1
+        assert any(c["slug"] == "selina_test" for c in imp_res["characters"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
