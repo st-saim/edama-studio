@@ -233,6 +233,19 @@ def _solve_ternary_chunk(
     )
 
 
+def unpack_ternary_signs(
+    qs: torch.Tensor,
+    target_device: torch.device,
+    target_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    q = qs.to(device=target_device, non_blocking=True)
+    c0 = (q & 0x03).to(target_dtype) - 1.0
+    c1 = ((q >> 2) & 0x03).to(target_dtype) - 1.0
+    c2 = ((q >> 4) & 0x03).to(target_dtype) - 1.0
+    c3 = ((q >> 6) & 0x03).to(target_dtype) - 1.0
+    return torch.stack((c0, c1, c2, c3), dim=-1).reshape(*qs.shape[:-2], qs.shape[-2] * 64)
+
+
 def dequantize_ternary_q2(
     qs: torch.Tensor,
     scales: torch.Tensor,
@@ -248,6 +261,258 @@ def dequantize_ternary_q2(
     unpacked = torch.stack((c0, c1, c2, c3), dim=-1).reshape(*s.shape, 64)
     unpacked.mul_(s.unsqueeze(-1))
     return unpacked.reshape(*s.shape[:-1], -1)
+
+
+def _pack_ternary_codes_q2(t_int: torch.Tensor) -> tuple[torch.Tensor, int]:
+    codes = (t_int.to(torch.int8) + 1).to(torch.uint8)
+    code3_count = int((codes > 2).sum().item())
+    if code3_count != 0:
+        raise RuntimeError(f"Illegal non-ternary code 3 emitted: {code3_count}")
+    qs = (
+        codes[..., 0::4]
+        | (codes[..., 1::4] << 2)
+        | (codes[..., 2::4] << 4)
+        | (codes[..., 3::4] << 6)
+    ).contiguous()
+    return qs, code3_count
+
+
+@torch.no_grad()
+def _init_group_ternary_scale(w_pre: torch.Tensor, a_blk: torch.Tensor) -> torch.Tensor:
+    w_abs = w_pre.abs()
+    order = torch.argsort(w_abs, dim=-1, descending=True)
+    w_sorted = w_abs.gather(-1, order)
+    a_sorted = a_blk.gather(-1, order)
+    num = torch.cumsum(a_sorted * w_sorted, dim=-1)
+    den = torch.cumsum(a_sorted, dim=-1).clamp(min=1e-12)
+    score = num.square() / den
+    k_best = torch.argmax(score, dim=-1, keepdim=True)
+    d = (num.gather(-1, k_best) / den.gather(-1, k_best)).squeeze(-1).clamp(min=0.0, max=65504.0)
+    for _ in range(2):
+        d_f = d.to(torch.float16).float()
+        active = d_f > 0.0
+        inv_d = torch.where(active, 1.0 / d_f.clamp(min=1e-8), torch.zeros_like(d_f))
+        t = torch.round(w_pre * inv_d.unsqueeze(-1)).clamp(-1.0, 1.0)
+        denom = (a_blk * t.square()).sum(dim=-1)
+        d = torch.where(
+            denom > 0.0,
+            (a_blk * w_pre * t).sum(dim=-1) / denom.clamp(min=1e-12),
+            torch.zeros_like(d),
+        ).clamp(min=0.0, max=65504.0)
+    return d.clamp(min=0.0, max=65504.0)
+
+
+@torch.no_grad()
+def solve_gptq_ternary_group64(
+    weight: torch.Tensor,
+    gram: torch.Tensor,
+    shared_gram: torch.Tensor | None = None,
+    expert_counts: torch.Tensor | None = None,
+    prior_strength: float = 32.0,
+    damp_ratio: float = 0.015,
+    chunk_experts: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
+    # Batched block-64 ternary GPTQ with shrinkage prior for sparse experts, Hessian scale refit, and monotonic guard.
+    is_2d = weight.ndim == 2
+    if is_2d:
+        w_3d = weight.unsqueeze(0)
+        g_3d = gram.unsqueeze(0) if gram.ndim == 2 else gram
+    elif weight.ndim == 3:
+        w_3d = weight
+        g_3d = gram.unsqueeze(0).expand(weight.shape[0], -1, -1) if gram.ndim == 2 else gram
+    else:
+        raise ValueError(f"Expected 2D or 3D weight, got shape {tuple(weight.shape)}")
+
+    num_e, out_dim, in_dim = (int(x) for x in w_3d.shape)
+    if in_dim % 64 != 0:
+        raise ValueError(f"Last dimension {in_dim} is not divisible by 64")
+    if g_3d.shape != (num_e, in_dim, in_dim):
+        raise ValueError(f"Incompatible gram shape {tuple(g_3d.shape)} for weight {tuple(w_3d.shape)}")
+
+    n_groups = in_dim // 64
+    dev = weight.device
+    out_qs = torch.empty((num_e, out_dim, n_groups, 16), dtype=torch.uint8, device="cpu")
+    out_scales = torch.empty((num_e, out_dim, n_groups), dtype=torch.float16, device="cpu")
+
+    shared_f = shared_gram.to(device=dev, dtype=torch.float32) if shared_gram is not None else None
+    counts_f = expert_counts.to(device=dev, dtype=torch.float32) if expert_counts is not None else None
+    eye_in = torch.eye(in_dim, device=dev, dtype=torch.float32)
+
+    neg_count = 0
+    zero_count = 0
+    pos_count = 0
+    code3_count = 0
+    fallback_rows = 0
+    total_rows = num_e * out_dim
+    sum_w2 = 0.0
+    sum_err2 = 0.0
+    sum_gptq_q = 0.0
+    sum_diag_q = 0.0
+    sum_final_q = 0.0
+    sum_orig_q = 0.0
+
+    step = max(1, min(chunk_experts, num_e))
+    for start in range(0, num_e, step):
+        end = min(start + step, num_e)
+        bsz = end - start
+        w_orig = w_3d[start:end].to(device=dev, dtype=torch.float32).clone()
+        g_chunk = g_3d[start:end].to(device=dev, dtype=torch.float32)
+        if shared_f is not None and counts_f is not None:
+            cnt_c = counts_f[start:end].clamp(min=0.0)
+            alpha = (cnt_c / (cnt_c + float(prior_strength))).reshape(bsz, 1, 1)
+            g_blend = alpha * g_chunk + (1.0 - alpha) * shared_f.unsqueeze(0)
+        elif shared_f is not None:
+            g_blend = 0.5 * g_chunk + 0.5 * shared_f.unsqueeze(0)
+        else:
+            g_blend = g_chunk
+
+        g_blend = 0.5 * (g_blend + g_blend.transpose(-1, -2))
+        diag_mean = g_blend.diagonal(dim1=-2, dim2=-1).mean(dim=-1)
+        diag_scale = torch.where(diag_mean > 0.0, diag_mean, torch.ones_like(diag_mean)).reshape(bsz, 1, 1)
+
+        cur_damp = float(damp_ratio)
+        H = None
+        U = None
+        for _retry in range(4):
+            H_try = g_blend + (cur_damp * diag_scale) * eye_in.unsqueeze(0)
+            try:
+                L = torch.linalg.cholesky(H_try)
+                H_inv = torch.cholesky_inverse(L)
+                H_inv = 0.5 * (H_inv + H_inv.transpose(-1, -2))
+                U = torch.linalg.cholesky(H_inv, upper=True)
+                H = H_try
+                break
+            except RuntimeError:
+                cur_damp *= 2.5
+        if H is None or U is None:
+            H = eye_in.unsqueeze(0).expand(bsz, -1, -1).clone()
+            U = H.clone()
+
+        w_work = w_orig.clone()
+        q_all = torch.empty((bsz, out_dim, n_groups, 64), dtype=torch.int8, device=dev)
+        d_all = torch.empty((bsz, out_dim, n_groups), dtype=torch.float16, device=dev)
+        w_hat_gptq = torch.empty_like(w_orig)
+
+        for g_idx in range(n_groups):
+            b0 = 64 * g_idx
+            b1 = b0 + 64
+            w_pre = w_work[:, :, b0:b1].clone()
+            u_bb = U[:, b0:b1, b0:b1]
+            u_diag = u_bb.diagonal(dim1=-2, dim2=-1).clamp(min=1e-6)
+            a_blk = (1.0 / u_diag.square()).unsqueeze(1).expand(-1, out_dim, -1)
+            d = _init_group_ternary_scale(w_pre, a_blk)
+
+            w_blk = w_pre.clone()
+            q_blk = torch.empty_like(w_blk)
+            for c in range(64):
+                u_cc = u_bb[:, c, c].clamp(min=1e-6).unsqueeze(1)
+                d_f = d.to(torch.float16).float()
+                q_c = torch.where(
+                    d_f > 0.0,
+                    torch.round(w_blk[:, :, c] / d_f.clamp(min=1e-8)).clamp(-1.0, 1.0),
+                    torch.zeros_like(d_f),
+                )
+                q_blk[:, :, c] = q_c
+                err_c = (w_blk[:, :, c] - q_c * d_f) / u_cc
+                if c < 63:
+                    w_blk[:, :, c + 1 :] -= err_c.unsqueeze(-1) * u_bb[:, c, c + 1 :].unsqueeze(1)
+
+            H_bb = H[:, b0:b1, b0:b1]
+            qH = torch.bmm(q_blk, H_bb)
+            num = (w_pre * qH).sum(dim=-1)
+            den = (q_blk * qH).sum(dim=-1)
+            d_refit = torch.where(
+                den > 1e-12,
+                (num / den.clamp(min=1e-12)).clamp(min=0.0, max=65504.0),
+                torch.zeros_like(d),
+            ).to(torch.float16)
+            w_hat_blk = q_blk * d_refit.float().unsqueeze(-1)
+            q_all[:, :, g_idx, :] = q_blk.to(torch.int8)
+            d_all[:, :, g_idx] = d_refit
+            w_hat_gptq[:, :, b0:b1] = w_hat_blk
+
+            if b1 < in_dim:
+                e_blk = w_pre - w_hat_blk
+                err_scaled = torch.linalg.solve_triangular(
+                    u_bb, e_blk.transpose(1, 2), upper=True, left=True
+                ).transpose(1, 2)
+                w_work[:, :, b1:] -= torch.bmm(err_scaled, U[:, b0:b1, b1:])
+
+        qs_gptq, c3_g = _pack_ternary_codes_q2(q_all)
+        code3_count += c3_g
+
+        # Monotonic guard: keep diagonal row where exact H-quadratic output error is lower.
+        h_diag = H.diagonal(dim1=-2, dim2=-1).clamp(min=0.0)
+        qs_diag, sc_diag, _ = solve_optimal_ternary_group64(
+            w_orig,
+            importance=h_diag,
+            group_size=64,
+            chunk_experts=bsz,
+        )
+        qs_diag = qs_diag.to(device=dev)
+        sc_diag = sc_diag.to(device=dev)
+        w_hat_diag = dequantize_ternary_q2(qs_diag, sc_diag, dev, target_dtype=torch.float32)
+
+        e_gptq = w_orig - w_hat_gptq
+        e_diag = w_orig - w_hat_diag
+        row_q_orig = (torch.bmm(w_orig, H) * w_orig).sum(dim=-1, dtype=torch.float64)
+        row_q_gptq = (torch.bmm(e_gptq, H) * e_gptq).sum(dim=-1, dtype=torch.float64)
+        row_q_diag = (torch.bmm(e_diag, H) * e_diag).sum(dim=-1, dtype=torch.float64)
+
+        use_diag = row_q_diag < row_q_gptq
+        fallback_rows += int(use_diag.sum().item())
+        row_q_final = torch.where(use_diag, row_q_diag, row_q_gptq)
+
+        qs_final = torch.where(use_diag.reshape(bsz, out_dim, 1, 1), qs_diag, qs_gptq)
+        sc_final = torch.where(use_diag.reshape(bsz, out_dim, 1), sc_diag, d_all)
+        w_hat_final = torch.where(use_diag.unsqueeze(-1), w_hat_diag, w_hat_gptq)
+
+        # Count ternary codes on the final selected rows.
+        c_list = [
+            qs_final & 0x03,
+            (qs_final >> 2) & 0x03,
+            (qs_final >> 4) & 0x03,
+            (qs_final >> 6) & 0x03,
+        ]
+        for cc in c_list:
+            neg_count += int((cc == 0).sum().item())
+            zero_count += int((cc == 1).sum().item())
+            pos_count += int((cc == 2).sum().item())
+            code3_count += int((cc == 3).sum().item())
+
+        sum_w2 += float(w_orig.square().sum(dtype=torch.float64).item())
+        sum_err2 += float((w_orig - w_hat_final).square().sum(dtype=torch.float64).item())
+        sum_orig_q += float(row_q_orig.sum().item())
+        sum_gptq_q += float(row_q_gptq.sum().item())
+        sum_diag_q += float(row_q_diag.sum().item())
+        sum_final_q += float(row_q_final.sum().item())
+
+        out_qs[start:end].copy_(qs_final.cpu())
+        out_scales[start:end].copy_(sc_final.cpu())
+
+    if code3_count != 0:
+        raise RuntimeError(f"Illegal non-ternary code 3 emitted in GPTQ solver: {code3_count}")
+
+    total_elems = max(1, neg_count + zero_count + pos_count)
+    stats = {
+        "total_elements": float(neg_count + zero_count + pos_count),
+        "neg_fraction": neg_count / total_elems,
+        "zero_fraction": zero_count / total_elems,
+        "pos_fraction": pos_count / total_elems,
+        "code_3_count": float(code3_count),
+        "fallback_rows": float(fallback_rows),
+        "fallback_row_fraction": fallback_rows / max(1, total_rows),
+        "rel_l2_error": (sum_err2 ** 0.5) / max(sum_w2 ** 0.5, 1e-12),
+        "orig_quad_energy": sum_orig_q,
+        "diag_quad_error": sum_diag_q,
+        "gptq_quad_error": sum_gptq_q,
+        "final_quad_error": sum_final_q,
+        "rel_quad_l2_error": (sum_final_q ** 0.5) / max(sum_orig_q ** 0.5, 1e-12),
+        "quad_error_reduction_pct": 100.0 * (sum_diag_q - sum_final_q) / max(sum_diag_q, 1e-12),
+    }
+    if is_2d:
+        return out_qs.squeeze(0), out_scales.squeeze(0), stats
+    return out_qs, out_scales, stats
 
 
 class _TernaryChunkedExpertMLPFn(torch.autograd.Function):
@@ -283,23 +548,57 @@ class _TernaryChunkedExpertMLPFn(torch.autograd.Function):
         x_chunk, up_q2_c, up_scales_c, down_q2_c, down_scales_c = ctx.saved_tensors
         dev = x_chunk.device
         dt = x_chunk.dtype
+        need_x = bool(ctx.needs_input_grad[0])
+        need_up_s = bool(ctx.needs_input_grad[2])
+        need_down_s = bool(ctx.needs_input_grad[4])
         gy = grad_out.to(dtype=dt)
+
         w_down = dequantize_ternary_q2(down_q2_c, down_scales_c, dev, target_dtype=dt)
         grad_h = torch.bmm(gy, w_down)
-        del w_down, gy
+        del w_down
+
         w_up = dequantize_ternary_q2(up_q2_c, up_scales_c, dev, target_dtype=dt)
         u = torch.bmm(x_chunk, w_up.transpose(1, 2))
         if ctx.is_relu2:
+            h = F.relu(u).square() if need_down_s else None
             grad_u = grad_h * (2.0 * F.relu(u))
         else:
             with torch.enable_grad():
                 u_req = u.detach().requires_grad_(True)
                 h_req = ctx.act_fn(u_req)
                 (grad_u,) = torch.autograd.grad(h_req, u_req, grad_h)
+                h = h_req.detach() if need_down_s else None
         del u, grad_h
-        grad_x = torch.bmm(grad_u.to(dtype=w_up.dtype), w_up)
+
+        grad_down_scales = None
+        if need_down_s:
+            assert h is not None
+            q_down_sign = unpack_ternary_signs(down_q2_c, dev, target_dtype=torch.float32)
+            grad_w_down = torch.bmm(gy.float().transpose(1, 2), h.float())
+            grad_down_scales = (
+                (grad_w_down * q_down_sign)
+                .reshape(down_scales_c.shape[0], down_scales_c.shape[1], down_scales_c.shape[2], 64)
+                .sum(dim=-1)
+                .to(device=down_scales_c.device, dtype=down_scales_c.dtype)
+            )
+            del q_down_sign, grad_w_down, h
+        del gy
+
+        grad_up_scales = None
+        if need_up_s:
+            q_up_sign = unpack_ternary_signs(up_q2_c, dev, target_dtype=torch.float32)
+            grad_w_up = torch.bmm(grad_u.float().transpose(1, 2), x_chunk.float())
+            grad_up_scales = (
+                (grad_w_up * q_up_sign)
+                .reshape(up_scales_c.shape[0], up_scales_c.shape[1], up_scales_c.shape[2], 64)
+                .sum(dim=-1)
+                .to(device=up_scales_c.device, dtype=up_scales_c.dtype)
+            )
+            del q_up_sign, grad_w_up
+
+        grad_x = torch.bmm(grad_u.to(dtype=w_up.dtype), w_up) if need_x else None
         del w_up, grad_u
-        return grad_x, None, None, None, None, None, None
+        return grad_x, None, grad_up_scales, None, grad_down_scales, None, None
 
 
 class TernaryNemotronHExperts(nn.Module):
@@ -354,8 +653,33 @@ class TernaryNemotronHExperts(nn.Module):
             _alloc((self.num_experts, self.input_dim, n_down_groups), torch.float16),
             persistent=True,
         )
+        self.trainable_up_scales: nn.Parameter | None = None
+        self.trainable_down_scales: nn.Parameter | None = None
         self.storage_device_str = str(dev)
         self.is_pinned = use_pin
+
+    def enable_scale_training(self) -> list[nn.Parameter]:
+        if self.trainable_up_scales is None:
+            self.trainable_up_scales = nn.Parameter(
+                self.up_scales.detach().to(dtype=torch.float32).clamp(min=1e-6).clone()
+            )
+        if self.trainable_down_scales is None:
+            self.trainable_down_scales = nn.Parameter(
+                self.down_scales.detach().to(dtype=torch.float32).clamp(min=1e-6).clone()
+            )
+        return [self.trainable_up_scales, self.trainable_down_scales]
+
+    def sync_and_disable_scale_training(self) -> None:
+        if self.trainable_up_scales is not None:
+            self.up_scales.copy_(
+                self.trainable_up_scales.detach().clamp(min=0.0, max=65504.0).to(dtype=torch.float16)
+            )
+            self.trainable_up_scales = None
+        if self.trainable_down_scales is not None:
+            self.down_scales.copy_(
+                self.trainable_down_scales.detach().clamp(min=0.0, max=65504.0).to(dtype=torch.float16)
+            )
+            self.trainable_down_scales = None
 
     def storage_bytes(self) -> int:
         return sum(
@@ -403,7 +727,10 @@ class TernaryNemotronHExperts(nn.Module):
 
         final_hidden_states = torch.zeros_like(hidden_states)
         buf_dev = self.up_q2.device
-        use_autograd_fn = torch.is_grad_enabled() and hidden_states.requires_grad
+        up_src = self.trainable_up_scales if self.trainable_up_scales is not None else self.up_scales
+        down_src = self.trainable_down_scales if self.trainable_down_scales is not None else self.down_scales
+        scales_need_grad = bool(up_src.requires_grad or down_src.requires_grad)
+        use_autograd_fn = torch.is_grad_enabled() and (hidden_states.requires_grad or scales_need_grad)
 
         for start in range(0, len(active), self.expert_chunk_size):
             chunk = active[start : start + self.expert_chunk_size]
@@ -419,9 +746,9 @@ class TernaryNemotronHExperts(nn.Module):
                     w_grid[row_i, :cnt, 0] = sorted_w[off : off + cnt]
                 e_ids_buf = torch.tensor(e_ids, dtype=torch.long, device=buf_dev)
                 up_q2_c = self.up_q2[e_ids_buf]
-                up_sc_c = self.up_scales[e_ids_buf]
                 down_q2_c = self.down_q2[e_ids_buf]
-                down_sc_c = self.down_scales[e_ids_buf]
+            up_sc_c = up_src[e_ids_buf]
+            down_sc_c = down_src[e_ids_buf]
 
             x_chunk = hidden_states[tok_grid]
             if use_autograd_fn:
@@ -608,6 +935,7 @@ def load_ternary_edama_model(
 
     info: dict[str, Any] = {
         "mode": "ternary_q2_moe",
+        "model_dir": str(model_dir),
         "format_version": quant_cfg.get("format_version"),
         "group_size": 64,
         "values": [-1, 0, 1],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -191,7 +192,7 @@ def stream_chat_events(
     if stop_on_think_end:
         criteria.append(StopOnSubsequenceCriteria(int(input_ids.shape[1]), _THINK_CLOSE, tokenizer))
 
-    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=False, timeout=120.0)
+    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=False, timeout=0.5)
     gen_kwargs: dict[str, Any] = {
         "input_ids": input_ids,
         "attention_mask": attn_mask,
@@ -214,6 +215,10 @@ def stream_chat_events(
     gen_error: list[BaseException] = []
     generated_token_count = [0]
     t0 = time.perf_counter()
+    t_first_token: float | None = None
+    last_activity = t0
+    idle_timeout_s = 600.0
+    timed_out = False
 
     def _run_generate() -> None:
         try:
@@ -234,36 +239,66 @@ def stream_chat_events(
     think_parts: list[str] = []
     content_parts: list[str] = []
     try:
-        for text_chunk in streamer:
+        while True:
             if abort_event is not None and abort_event.is_set():
                 break
+            try:
+                text_chunk = streamer.text_queue.get(timeout=0.5)
+            except queue.Empty:
+                if future.done():
+                    break
+                if (time.perf_counter() - last_activity) >= idle_timeout_s:
+                    timed_out = True
+                    if abort_event is not None:
+                        abort_event.set()
+                    break
+                continue
+            if text_chunk == streamer.stop_signal:
+                break
+            last_activity = time.perf_counter()
+            if text_chunk and t_first_token is None:
+                t_first_token = last_activity
             for ev_type, piece in splitter.feed(text_chunk):
                 if ev_type == "think_delta":
                     think_parts.append(piece)
                 else:
                     content_parts.append(piece)
                 yield {"type": ev_type, "text": piece}
-        for ev_type, piece in splitter.flush():
-            if ev_type == "think_delta":
-                think_parts.append(piece)
-            else:
-                content_parts.append(piece)
-            yield {"type": ev_type, "text": piece}
+        if not timed_out:
+            for ev_type, piece in splitter.flush():
+                if ev_type == "think_delta":
+                    think_parts.append(piece)
+                else:
+                    content_parts.append(piece)
+                yield {"type": ev_type, "text": piece}
     finally:
         try:
             future.result(timeout=30.0)
         except Exception:
             pass
 
+    if timed_out:
+        yield {
+            "type": "error",
+            "error": "生成がタイムアウトしました（CPUオフロード環境では build-essential / Rust の導入を推奨します）。",
+        }
+        return
+
     if gen_error:
         yield {"type": "error", "error": str(gen_error[0])}
         return
 
-    elapsed = max(1e-6, time.perf_counter() - t0)
+    t_end = time.perf_counter()
+    elapsed = max(1e-6, t_end - t0)
     full_text = "".join(think_parts) + "".join(content_parts)
     approx_tok = generated_token_count[0]
     if approx_tok <= 0 and full_text:
         approx_tok = len(tokenizer.encode(full_text, add_special_tokens=False))
+    ttft_s = (t_first_token - t0) if t_first_token is not None else elapsed
+    if t_first_token is not None and approx_tok > 1 and (t_end - t_first_token) > 5e-3:
+        decode_tok_per_s = round(max(1, approx_tok - 1) / max(1e-3, t_end - t_first_token), 2)
+    else:
+        decode_tok_per_s = round(approx_tok / elapsed, 2)
     peak_alloc_gib = 0.0
     peak_res_gib = 0.0
     if torch.cuda.is_available():
@@ -274,6 +309,8 @@ def stream_chat_events(
         "prompt_tokens": int(input_ids.shape[1]),
         "completion_tokens": int(approx_tok),
         "elapsed_s": round(elapsed, 3),
+        "ttft_s": round(ttft_s, 3),
+        "decode_tok_per_s": decode_tok_per_s,
         "tok_per_s": round(approx_tok / elapsed, 2),
         "peak_alloc_gib": peak_alloc_gib,
         "peak_reserved_gib": peak_res_gib,

@@ -316,6 +316,7 @@ pub unsafe extern "C" fn edama_cpu_moe_ternary_f32(
     if pairs.is_empty() {
         return;
     }
+    pairs.sort_unstable_by_key(|p| p.exp);
 
     let s_n = pairs.len();
     let mut xv0 = vec![0.0f32; t_n * nb_k];
@@ -477,6 +478,7 @@ pub unsafe extern "C" fn edama_cpu_moe_int4_f32(
     if pairs.is_empty() {
         return;
     }
+    pairs.sort_unstable_by_key(|p| p.exp);
 
     let s_n = pairs.len();
     let w4a8_flag = is_w4a8 != 0;

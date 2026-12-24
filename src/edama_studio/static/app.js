@@ -67,6 +67,24 @@
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buf = "";
+    let sawDone = false;
+    function dispatchBlock(block) {
+      const line = block.split("\n").find((l) => l.startsWith("data: "));
+      if (!line) return;
+      const raw = line.slice(6).trim();
+      if (!raw || raw === "[DONE]") {
+        if (raw === "[DONE]") sawDone = true;
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_e) {
+        return;
+      }
+      if (parsed && parsed.type === "done") sawDone = true;
+      onEvent(parsed);
+    }
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -74,16 +92,17 @@
       const parts = buf.split("\n\n");
       buf = parts.pop() || "";
       for (const block of parts) {
-        const line = block.split("\n").find((l) => l.startsWith("data: "));
-        if (!line) continue;
-        const raw = line.slice(6).trim();
-        if (!raw || raw === "[DONE]") continue;
-        try {
-          onEvent(JSON.parse(raw));
-        } catch (_e) {
-          // ignore partial event
-        }
+        dispatchBlock(block);
       }
+    }
+    buf += decoder.decode();
+    if (buf.trim()) {
+      for (const block of buf.split("\n\n")) {
+        if (block.trim()) dispatchBlock(block);
+      }
+    }
+    if (!sawDone) {
+      throw new Error("生成ストリームが途中で終了しました。サーバーログまたはエンジン状態を確認してください。");
     }
   }
 
@@ -131,7 +150,16 @@
       $("vram-fill").style.width = "0%";
     }
     const last = st.last_gen_stats || {};
-    $("tps-text").textContent = last.tok_per_s ? `${last.tok_per_s} tok/s` : "";
+    $("tps-text").textContent = last.decode_tok_per_s
+      ? `decode ${last.decode_tok_per_s} tok/s (TTFT ${last.ttft_s || 0}s)`
+      : (last.tok_per_s ? `${last.tok_per_s} tok/s` : "");
+
+    const baseEngramInput = $("engram-base-dir");
+    if (baseEngramInput) {
+      baseEngramInput.placeholder = st.default_base_engram_dir
+        ? `自動検出済み (${st.default_base_engram_dir})`
+        : "自動検出（同梱アダプタ）";
+    }
 
     $("eng-status-json").textContent = JSON.stringify(
       {
@@ -141,6 +169,7 @@
         lora_path: st.lora_path,
         lora_loops: st.lora_loops,
         engram_path: st.engram_path,
+        default_base_engram_dir: st.default_base_engram_dir,
         hybrid_engine: st.hybrid_engine,
         last_gen_stats: st.last_gen_stats,
         last_error: st.last_error,
@@ -391,7 +420,10 @@
     try {
       const payloadMsgs = [
         { role: "system", content: $("rp-system").value.trim() },
-        ...state.rpMessages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
+        ...state.rpMessages
+          .slice(0, -1)
+          .filter((m) => m.role !== "assistant" || (m.content && m.content.trim()))
+          .map((m) => ({ role: m.role, content: m.content })),
       ];
       await consumeSse(
         "/api/rp/chat",
@@ -399,6 +431,7 @@
           messages: payloadMsgs,
           enable_thinking: $("rp-thinking").checked,
           temperature: Number($("rp-temp").value),
+          repetition_penalty: Number($("rp-rep").value || 1.06),
           max_tokens: Number($("rp-max").value),
         },
         (ev) => {

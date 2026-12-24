@@ -328,3 +328,118 @@ def test_is_prime_and_engram_self_healing_offload() -> None:
     for doc_name, doc_path in server._DOCS_ALLOWLIST.items():
         assert doc_path == (pkg_dir / "docs" / doc_name)
         assert doc_path.is_file()
+
+
+def test_community_fixes_kernel_guard_optional_lore_autodetect_and_sse_error(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    import sys
+
+    from edama_ft import character_dataset, train_lora
+
+    # 1. Windows and missing-compiler Triton kernel guards must fall back cleanly instead of raising.
+    with monkeypatch.context() as m:
+        m.setattr(torch.cuda, "is_available", lambda: True)
+        m.setattr(sys, "platform", "win32")
+        assert train_lora.activate_hub_mamba_kernels() == {}
+
+        m.setattr(sys, "platform", "linux")
+        m.setattr(shutil, "which", lambda _name: None)
+        assert train_lora.activate_hub_mamba_kernels() == {}
+
+    # 2. Minimal {"edits": [...]} lore JSON must validate and auto-fill probes/controls.
+    minimal_lore = {"edits": [{"prompt": "ご主人様の呼び方は？", "answer": "坊ちゃまとお呼びします。"}]}
+    check = character_dataset.validate_lore_data(minimal_lore)
+    assert check["valid"] is True
+    assert check["num_edits"] == 1
+    assert check["num_eval_paraphrases"] == 1
+    assert check["num_unrelated_controls"] == 2
+
+    # 3. Auto-detect bundled adapters/edama-rp-engram from resolved_model_dir and recover after SSE error.
+    tok = _TinyTok()
+    model = _tiny_model(len(tok))
+    ecfg = EngramHyperConfig(
+        tokenizer_name_or_path="tiny",
+        layer_ids=(1, 3),
+        hidden_size=64,
+        max_ngram_size=3,
+        n_embed_per_ngram=16,
+        n_head_per_ngram=4,
+        engram_vocab_size=(128, 128),
+        kernel_size=4,
+        pad_id=0,
+        vocab_size=len(tok),
+    )
+    sidecar = EdamaEngramSidecar.from_tokenizer(ecfg, tokenizer=tok, cpu_offload=False)
+    fake_model_dir = tmp_path / "cached_model"
+    bundled_engram = fake_model_dir / "adapters" / "edama-rp-engram"
+    sidecar.save_pretrained(bundled_engram, dtype=torch.float32)
+
+    mgr = RuntimeManager(work_dir=tmp_path / "studio_work_comm")
+    mgr.attach_preloaded_model(model, tok, model_id="tiny-edama")
+    mgr.resolved_model_dir = fake_model_dir
+    srv = create_studio_server(mgr, host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        status = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
+        assert status["default_base_engram_dir"] == str(bundled_engram)
+
+        def _post_json(path: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            return json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+
+        def _post_sse(path: str, payload: dict) -> list[dict]:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            raw = urllib.request.urlopen(req).read().decode("utf-8")
+            return [json.loads(ln[6:]) for ln in raw.splitlines() if ln.startswith("data: ")]
+
+        edit_res = _post_json(
+            "/api/rp/engram-edit",
+            {
+                "base_engram_dir": None,
+                "output_name": "auto_minimal",
+                "steps": 2,
+                "lr": 0.05,
+                "lambda_anchor": 0.1,
+                "lore_data": minimal_lore,
+            },
+        )
+        assert Path(edit_res["output_dir"]).is_dir()
+        assert edit_res["report"]["num_probes"] == 1
+        assert edit_res["report"]["num_unrelated"] == 2
+
+        orig_generate = model.generate
+
+        def _boom_generate(*_args, **_kwargs):
+            raise RuntimeError("simulated triton boom")
+
+        model.generate = _boom_generate
+        err_evs = _post_sse(
+            "/api/rp/chat",
+            {"messages": [{"role": "user", "content": "あいう"}], "max_tokens": 4},
+        )
+        assert any(ev.get("type") == "error" and "simulated triton boom" in ev.get("error", "") for ev in err_evs)
+        st_after_err = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
+        assert st_after_err["state"] == "ready"
+
+        model.generate = orig_generate
+        ok_evs = _post_sse(
+            "/api/rp/chat",
+            {"messages": [{"role": "user", "content": "あいう"}], "max_tokens": 4},
+        )
+        assert ok_evs[-1]["type"] == "done"
+        assert "ttft_s" in ok_evs[-1]["stats"]
+        assert "decode_tok_per_s" in ok_evs[-1]["stats"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

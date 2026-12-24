@@ -1,13 +1,12 @@
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <vector>
-
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
 
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
@@ -23,6 +22,99 @@
 #endif
 
 namespace {
+
+class PersistentPool {
+public:
+    explicit PersistentPool(int32_t workers) : num_workers_(std::max(1, workers)) {
+        if (num_workers_ > 1) {
+            threads_.reserve(static_cast<size_t>(num_workers_ - 1));
+            for (int32_t wid = 1; wid < num_workers_; ++wid) {
+                threads_.emplace_back([this, wid]() { worker_loop(wid); });
+            }
+        }
+    }
+
+    ~PersistentPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    int32_t num_workers() const { return num_workers_; }
+
+    template <typename Fn>
+    void parallel_for(int32_t active_threads, Fn&& fn) {
+        int32_t use_t = std::clamp(active_threads, 1, num_workers_);
+        if (use_t <= 1) {
+            fn(0, 1);
+            return;
+        }
+        std::function<void(int32_t, int32_t)> task = std::forward<Fn>(fn);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_ = &task;
+            active_workers_ = use_t;
+            remaining_ = use_t - 1;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        task(0, use_t);
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return remaining_ == 0; });
+        job_ = nullptr;
+    }
+
+private:
+    void worker_loop(int32_t wid) {
+        uint64_t seen_epoch = 0;
+        for (;;) {
+            const std::function<void(int32_t, int32_t)>* cur_job = nullptr;
+            int32_t cur_active = 1;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [this, seen_epoch]() { return epoch_ != seen_epoch; });
+                seen_epoch = epoch_;
+                if (stop_) return;
+                cur_job = job_;
+                cur_active = active_workers_;
+            }
+            if (cur_job != nullptr && wid < cur_active) {
+                (*cur_job)(wid, cur_active);
+                std::lock_guard<std::mutex> lk(mu_);
+                --remaining_;
+                if (remaining_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    int32_t num_workers_;
+    int32_t active_workers_ = 1;
+    int32_t remaining_ = 0;
+    uint64_t epoch_ = 0;
+    bool stop_ = false;
+    const std::function<void(int32_t, int32_t)>* job_ = nullptr;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> threads_;
+};
+
+PersistentPool& global_pool() {
+    static PersistentPool pool([]() {
+        unsigned hc = std::thread::hardware_concurrency();
+        if (hc == 0) hc = 1;
+        return std::min<int32_t>(static_cast<int32_t>(hc), 32);
+    }());
+    return pool;
+}
 
 uint32_t g_fp16_to_fp32_bits[65536];
 std::once_flag g_fp16_init_flag;
@@ -255,14 +347,9 @@ struct ActivePair {
 };
 
 int32_t effective_threads(int32_t req) {
-#if defined(_OPENMP)
     if (req > 0) return req;
-    int32_t max_t = omp_get_max_threads();
+    int32_t max_t = global_pool().num_workers();
     return std::clamp(max_t / 2, 1, 8);
-#else
-    (void)req;
-    return 1;
-#endif
 }
 
 }  // namespace
@@ -270,10 +357,7 @@ int32_t effective_threads(int32_t req) {
 extern "C" {
 
 EDAMA_API int32_t edama_cpu_moe_backend_info(void) {
-    int32_t flags = 0;
-#if defined(_OPENMP)
-    flags |= 1;
-#endif
+    int32_t flags = 1;
 #if EDAMA_HAS_AVX2_FMA
     flags |= 2;
 #endif
@@ -312,6 +396,9 @@ EDAMA_API void edama_cpu_moe_ternary_f32(
         }
     }
     if (pairs.empty()) return;
+    std::sort(pairs.begin(), pairs.end(), [](const ActivePair& a, const ActivePair& b) {
+        return a.exp < b.exp;
+    });
 
     const int32_t S = static_cast<int32_t>(pairs.size());
     const int32_t g_k = K >> 6;
@@ -337,26 +424,28 @@ EDAMA_API void edama_cpu_moe_ternary_f32(
 
     std::vector<float> hidden(static_cast<size_t>(S) * M);
     const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(n_thr)
-#endif
-    for (int64_t idx = 0; idx < up_total; ++idx) {
-        int32_t s = static_cast<int32_t>(idx / M);
-        int32_t row = static_cast<int32_t>(idx % M);
-        const ActivePair ap = pairs[s];
-        const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
-        const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
-        const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
-        const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
-        const float* v2 = xv2.data() + static_cast<size_t>(ap.tok) * nb_k;
-        const float* v3 = xv3.data() + static_cast<size_t>(ap.tok) * nb_k;
+    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+        int64_t chunk = (up_total + total_w - 1) / total_w;
+        int64_t start = static_cast<int64_t>(wid) * chunk;
+        int64_t end = std::min(start + chunk, up_total);
+        for (int64_t idx = start; idx < end; ++idx) {
+            int32_t s = static_cast<int32_t>(idx / M);
+            int32_t row = static_cast<int32_t>(idx % M);
+            const ActivePair ap = pairs[s];
+            const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
+            const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
+            const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
+            const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
+            const float* v2 = xv2.data() + static_cast<size_t>(ap.tok) * nb_k;
+            const float* v3 = xv3.data() + static_cast<size_t>(ap.tok) * nb_k;
 #if EDAMA_HAS_AVX2_FMA
-        float u = dot_q2_group64_row_avx2(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
+            float u = dot_q2_group64_row_avx2(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
 #else
-        float u = dot_q2_group64_row_scalar(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
+            float u = dot_q2_group64_row_scalar(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
 #endif
-        hidden[idx] = apply_act(u, is_relu2);
-    }
+            hidden[idx] = apply_act(u, is_relu2);
+        }
+    });
 
     std::vector<float> hv0(static_cast<size_t>(S) * nb_m);
     std::vector<float> hv1(static_cast<size_t>(S) * nb_m);
@@ -375,25 +464,27 @@ EDAMA_API void edama_cpu_moe_ternary_f32(
 
     std::vector<float> y_buf(static_cast<size_t>(S) * K);
     const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(n_thr)
-#endif
-    for (int64_t idx = 0; idx < down_total; ++idx) {
-        int32_t s = static_cast<int32_t>(idx / K);
-        int32_t row = static_cast<int32_t>(idx % K);
-        const ActivePair ap = pairs[s];
-        const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
-        const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
-        const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
-        const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
-        const float* v2 = hv2.data() + static_cast<size_t>(s) * nb_m;
-        const float* v3 = hv3.data() + static_cast<size_t>(s) * nb_m;
+    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+        int64_t chunk = (down_total + total_w - 1) / total_w;
+        int64_t start = static_cast<int64_t>(wid) * chunk;
+        int64_t end = std::min(start + chunk, down_total);
+        for (int64_t idx = start; idx < end; ++idx) {
+            int32_t s = static_cast<int32_t>(idx / K);
+            int32_t row = static_cast<int32_t>(idx % K);
+            const ActivePair ap = pairs[s];
+            const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
+            const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
+            const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
+            const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
+            const float* v2 = hv2.data() + static_cast<size_t>(s) * nb_m;
+            const float* v3 = hv3.data() + static_cast<size_t>(s) * nb_m;
 #if EDAMA_HAS_AVX2_FMA
-        y_buf[idx] = dot_q2_group64_row_avx2(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
+            y_buf[idx] = dot_q2_group64_row_avx2(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
 #else
-        y_buf[idx] = dot_q2_group64_row_scalar(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
+            y_buf[idx] = dot_q2_group64_row_scalar(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
 #endif
-    }
+        }
+    });
 
     for (int32_t s = 0; s < S; ++s) {
         const ActivePair ap = pairs[s];
@@ -438,6 +529,9 @@ EDAMA_API void edama_cpu_moe_int4_f32(
         }
     }
     if (pairs.empty()) return;
+    std::sort(pairs.begin(), pairs.end(), [](const ActivePair& a, const ActivePair& b) {
+        return a.exp < b.exp;
+    });
 
     const int32_t S = static_cast<int32_t>(pairs.size());
     const int32_t g_k = K >> 6;
@@ -469,24 +563,26 @@ EDAMA_API void edama_cpu_moe_int4_f32(
 
     std::vector<float> hidden(static_cast<size_t>(S) * M);
     const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(n_thr)
-#endif
-    for (int64_t idx = 0; idx < up_total; ++idx) {
-        int32_t s = static_cast<int32_t>(idx / M);
-        int32_t row = static_cast<int32_t>(idx % M);
-        const ActivePair ap = pairs[s];
-        const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
-        const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
-        const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
-        const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
+    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+        int64_t chunk = (up_total + total_w - 1) / total_w;
+        int64_t start = static_cast<int64_t>(wid) * chunk;
+        int64_t end = std::min(start + chunk, up_total);
+        for (int64_t idx = start; idx < end; ++idx) {
+            int32_t s = static_cast<int32_t>(idx / M);
+            int32_t row = static_cast<int32_t>(idx % M);
+            const ActivePair ap = pairs[s];
+            const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
+            const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
+            const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
+            const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
 #if EDAMA_HAS_AVX2_FMA
-        float u = dot_int4_group64_row_avx2(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
+            float u = dot_int4_group64_row_avx2(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
 #else
-        float u = dot_int4_group64_row_scalar(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
+            float u = dot_int4_group64_row_scalar(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
 #endif
-        hidden[idx] = apply_act(u, is_relu2);
-    }
+            hidden[idx] = apply_act(u, is_relu2);
+        }
+    });
 
     std::vector<float> hv0(static_cast<size_t>(S) * nb_m);
     std::vector<float> hv1(static_cast<size_t>(S) * nb_m);
@@ -506,23 +602,25 @@ EDAMA_API void edama_cpu_moe_int4_f32(
 
     std::vector<float> y_buf(static_cast<size_t>(S) * K);
     const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(n_thr)
-#endif
-    for (int64_t idx = 0; idx < down_total; ++idx) {
-        int32_t s = static_cast<int32_t>(idx / K);
-        int32_t row = static_cast<int32_t>(idx % K);
-        const ActivePair ap = pairs[s];
-        const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
-        const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
-        const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
-        const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
+    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+        int64_t chunk = (down_total + total_w - 1) / total_w;
+        int64_t start = static_cast<int64_t>(wid) * chunk;
+        int64_t end = std::min(start + chunk, down_total);
+        for (int64_t idx = start; idx < end; ++idx) {
+            int32_t s = static_cast<int32_t>(idx / K);
+            int32_t row = static_cast<int32_t>(idx % K);
+            const ActivePair ap = pairs[s];
+            const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
+            const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
+            const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
+            const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
 #if EDAMA_HAS_AVX2_FMA
-        y_buf[idx] = dot_int4_group64_row_avx2(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
+            y_buf[idx] = dot_int4_group64_row_avx2(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
 #else
-        y_buf[idx] = dot_int4_group64_row_scalar(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
+            y_buf[idx] = dot_int4_group64_row_scalar(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
 #endif
-    }
+        }
+    });
 
     for (int32_t s = 0; s < S; ++s) {
         const ActivePair ap = pairs[s];

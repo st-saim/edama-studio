@@ -313,6 +313,13 @@ def create_studio_server(
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 manager.abort_event.set()
+            except Exception as exc:
+                manager.last_error = str(exc)
+                try:
+                    self.wfile.write(_sse_line({"type": "error", "error": str(exc)}))
+                    self.wfile.flush()
+                except Exception:
+                    pass
             finally:
                 manager.state = RuntimeState.READY if manager.model is not None else RuntimeState.UNLOADED
                 manager._gen_lock.release()
@@ -372,7 +379,7 @@ def create_studio_server(
                 temperature=float(body.get("temperature", 0.7)),
                 top_p=float(body.get("top_p", 0.95)),
                 top_k=int(body.get("top_k", 20)),
-                repetition_penalty=float(body.get("repetition_penalty", 1.03)),
+                repetition_penalty=float(body.get("repetition_penalty", 1.06)),
             )
 
         def _handle_openai_chat(self, body: dict[str, Any]) -> None:
@@ -484,11 +491,20 @@ def create_studio_server(
                         self.wfile.write(_sse_line("[DONE]"))
                         self.wfile.flush()
                     elif ev["type"] == "error":
+                        manager.last_error = str(ev["error"])
                         self.wfile.write(_sse_line({"error": {"message": ev["error"]}}))
                         self.wfile.write(_sse_line("[DONE]"))
                         self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 manager.abort_event.set()
+            except Exception as exc:
+                manager.last_error = str(exc)
+                try:
+                    self.wfile.write(_sse_line({"error": {"message": str(exc)}}))
+                    self.wfile.write(_sse_line("[DONE]"))
+                    self.wfile.flush()
+                except Exception:
+                    pass
             finally:
                 manager.state = RuntimeState.READY if manager.model is not None else RuntimeState.UNLOADED
                 manager._gen_lock.release()

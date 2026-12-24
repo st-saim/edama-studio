@@ -267,45 +267,67 @@ def evaluate_loss(
 
 
 def activate_hub_mamba_kernels() -> dict[str, str]:
-    """Bind prebuilt Linux Blackwell causal-conv1d/mamba-ssm hub kernels before modeling_nemotron_h is imported."""
+    """Bind prebuilt Linux causal-conv1d/mamba-ssm hub kernels before modeling_nemotron_h is imported."""
+    import shutil
     import sys
+    import sysconfig
 
-    if not torch.cuda.is_available():
+    if sys.platform != "linux" or not torch.cuda.is_available():
         return {}
     mh_name = "transformers.models.nemotron_h.modeling_nemotron_h"
     if mh_name in sys.modules and "mamba_ssm" not in sys.modules:
-        raise RuntimeError(
-            "transformers.models.nemotron_h.modeling_nemotron_h was imported before hub Mamba kernels were registered."
-        )
-    import kernels
+        return {}
 
-    loaded: dict[str, str] = {}
-    if "causal_conv1d" not in sys.modules:
-        sys.modules["causal_conv1d"] = kernels.get_kernel("kernels-community/causal-conv1d", version=4)
-    loaded["causal_conv1d"] = "hub:v4"
-    if "mamba_ssm" not in sys.modules:
-        ms = kernels.get_kernel("kernels-community/mamba-ssm", version=7)
-        sys.modules["mamba_ssm"] = ms
-    else:
-        ms = sys.modules["mamba_ssm"]
-    for sub_path in (
-        "ops",
-        "ops.triton",
-        "ops.triton.ssd_combined",
-        "ops.triton.selective_state_update",
-    ):
-        full_name = f"mamba_ssm.{sub_path}"
-        if full_name in sys.modules:
-            continue
-        obj = ms
-        for part in sub_path.split("."):
-            obj = getattr(obj, part, None)
-            if obj is None:
-                break
-        if obj is not None:
-            sys.modules[full_name] = obj
-    loaded["mamba_ssm"] = "hub:v7"
-    return loaded
+    compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+    inc_dir = sysconfig.get_paths().get("include") or ""
+    has_python_h = bool(inc_dir) and (Path(inc_dir) / "Python.h").is_file()
+    if compiler is None or not has_python_h:
+        print(
+            "[kernels] skipping hub Triton Mamba kernels "
+            "(missing C compiler or Python.h; install build-essential python3-dev on Ubuntu/WSL2)",
+            flush=True,
+        )
+        return {}
+
+    added_modules: list[str] = []
+    try:
+        import kernels
+
+        loaded: dict[str, str] = {}
+        if "causal_conv1d" not in sys.modules:
+            sys.modules["causal_conv1d"] = kernels.get_kernel("kernels-community/causal-conv1d", version=4)
+            added_modules.append("causal_conv1d")
+        loaded["causal_conv1d"] = "hub:v4"
+        if "mamba_ssm" not in sys.modules:
+            ms = kernels.get_kernel("kernels-community/mamba-ssm", version=7)
+            sys.modules["mamba_ssm"] = ms
+            added_modules.append("mamba_ssm")
+        else:
+            ms = sys.modules["mamba_ssm"]
+        for sub_path in (
+            "ops",
+            "ops.triton",
+            "ops.triton.ssd_combined",
+            "ops.triton.selective_state_update",
+        ):
+            full_name = f"mamba_ssm.{sub_path}"
+            if full_name in sys.modules:
+                continue
+            obj = ms
+            for part in sub_path.split("."):
+                obj = getattr(obj, part, None)
+                if obj is None:
+                    break
+            if obj is not None:
+                sys.modules[full_name] = obj
+                added_modules.append(full_name)
+        loaded["mamba_ssm"] = "hub:v7"
+        return loaded
+    except Exception as exc:
+        for mod_name in added_modules:
+            sys.modules.pop(mod_name, None)
+        print(f"[kernels] falling back to PyTorch Mamba reference ({exc})", flush=True)
+        return {}
 
 
 def _is_prequantized_model_ref(model_name: str) -> str | None:

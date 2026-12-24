@@ -1,0 +1,114 @@
+{
+  "model_ref": "roleplay-ja-ternary-v2 (distilled)",
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "cuda_visible_devices": "1",
+  "hard_cap_gib": 8.0,
+  "vram_budget_gib": 7.3,
+  "headroom_gib": 2.2,
+  "load_seconds": 137.46,
+  "hybrid_backend": "cpp17+avx2+fma+multithread",
+  "max_cpu_batch_tokens": 16,
+  "gpu_moe_layers": 4,
+  "cpu_moe_layers": 19,
+  "default_base_engram_autodetected": true,
+  "peak_reserved_gib_chat": 6.307,
+  "four_turn_senior_maid": [
+    {
+      "turn": 1,
+      "user": "おはようございます、クララ先輩！今日からよろしくお願いします。",
+      "assistant": "朝は私が一番早く来るわよ。だから遅刻しないでね。",
+      "contains_first_person_watashi": true,
+      "contains_self_name_clara": false,
+      "stats": {
+        "prompt_tokens": 80,
+        "completion_tokens": 14,
+        "elapsed_s": 9.133,
+        "ttft_s": 8.154,
+        "decode_tok_per_s": 13.28,
+        "tok_per_s": 1.53,
+        "peak_alloc_gib": 5.153,
+        "peak_reserved_gib": 5.199,
+        "aborted": false
+      }
+    },
+    {
+      "turn": 2,
+      "user": "銀食器の磨き方にコツってありますか？いつも曇りが取れなくて……。",
+      "assistant": "光が見えるように磨けばいいのよ。でも、強く磨きすぎないように気をつけてね。",
+      "contains_first_person_watashi": false,
+      "contains_self_name_clara": false,
+      "stats": {
+        "prompt_tokens": 121,
+        "completion_tokens": 18,
+        "elapsed_s": 3.648,
+        "ttft_s": 1.811,
+        "decode_tok_per_s": 9.26,
+        "tok_per_s": 4.93,
+        "peak_alloc_gib": 5.153,
+        "peak_reserved_gib": 5.201,
+        "aborted": false
+      }
+    },
+    {
+      "turn": 3,
+      "user": "すみません、さっき廊下で花瓶を倒しかけてしまいました。怒ってますか？",
+      "assistant": "大丈夫よ。ただ、次はもっと気をつけることね。",
+      "contains_first_person_watashi": false,
+      "contains_self_name_clara": false,
+      "stats": {
+        "prompt_tokens": 166,
+        "completion_tokens": 13,
+        "elapsed_s": 2.745,
+        "ttft_s": 1.878,
+        "decode_tok_per_s": 13.84,
+        "tok_per_s": 4.74,
+        "peak_alloc_gib": 5.153,
+        "peak_reserved_gib": 5.201,
+        "aborted": false
+      }
+    },
+    {
+      "turn": 4,
+      "user": "今日のシフト、もうすぐ終わりですね。明日も一緒に働けますか？",
+      "assistant": "うん、もちろんよ。一緒に働くのも悪くないかもね。",
+      "contains_first_person_watashi": false,
+      "contains_self_name_clara": false,
+      "stats": {
+        "prompt_tokens": 202,
+        "completion_tokens": 13,
+        "elapsed_s": 2.8,
+        "ttft_s": 1.948,
+        "decode_tok_per_s": 14.07,
+        "tok_per_s": 4.64,
+        "peak_alloc_gib": 5.153,
+        "peak_reserved_gib": 5.201,
+        "aborted": false
+      }
+    }
+  ],
+  "minimal_engram_edit": {
+    "base_engram_dir_sent": null,
+    "minimal_edits_only": true,
+    "num_edits": 2,
+    "num_probes_autofilled": 2,
+    "num_unrelated_autofilled": 2,
+    "best_step": 30,
+    "rolled_back": false,
+    "before_probe_nll": 2.4906,
+    "after_probe_nll": 0.0093,
+    "elapsed_seconds": 363.39,
+    "post_edit_turn1_reply": "私を「ひよこちゃん」って呼んでるの。いつでも相談って言えるかな？しいって言えるかな。って言えるかなって。ってって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言えるかなって言える",
+    "post_edit_contains_nickname": true,
+    "post_edit_stats": {
+      "prompt_tokens": 79,
+      "completion_tokens": 120,
+      "elapsed_s": 10.972,
+      "ttft_s": 1.875,
+      "decode_tok_per_s": 13.08,
+      "tok_per_s": 10.94,
+      "peak_alloc_gib": 6.186,
+      "peak_reserved_gib": 6.307,
+      "aborted": false
+    }
+  }
+}

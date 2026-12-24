@@ -196,7 +196,7 @@ class RuntimeManager:
         engram_cpu_offload: bool = True,
         cpu_moe_threads: int | None = None,
         cpu_only: bool = False,
-        max_cpu_batch_tokens: int = 1024,
+        max_cpu_batch_tokens: int = 16,
     ) -> dict[str, Any]:
         preset = get_preset(model_id_or_path)
         if preset is not None and preset.runtime == "gguf_external":
@@ -358,8 +358,9 @@ class RuntimeManager:
 
             src_dir = Path(base_engram_dir) if base_engram_dir else None
             if src_dir is None or not src_dir.is_dir():
-                if self.resolved_model_dir is not None and (self.resolved_model_dir / "adapters" / "edama-rp-engram").is_dir():
-                    src_dir = self.resolved_model_dir / "adapters" / "edama-rp-engram"
+                detected = self._detect_default_base_engram_dir()
+                if detected is not None:
+                    src_dir = Path(detected)
                 elif self.engram_path and Path(self.engram_path).is_dir():
                     src_dir = Path(self.engram_path)
             if src_dir is None or not src_dir.is_dir():
@@ -590,6 +591,14 @@ class RuntimeManager:
         threading.Thread(target=_runner, daemon=True, name=job_id).start()
         return job.to_dict()
 
+    def _detect_default_base_engram_dir(self) -> str | None:
+        if self.resolved_model_dir is None:
+            return None
+        cand = self.resolved_model_dir / "adapters" / "edama-rp-engram"
+        if (cand / "engram.safetensors").is_file() or cand.is_dir():
+            return str(cand)
+        return None
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             gpu_info: dict[str, Any] = {"available": False}
@@ -614,6 +623,7 @@ class RuntimeManager:
                 "lora_path": self.lora_path,
                 "lora_loops": loop_ctrl.cfg.num_loops if loop_ctrl is not None else 1,
                 "engram_path": self.engram_path,
+                "default_base_engram_dir": self._detect_default_base_engram_dir(),
                 "engram_cpu_offload": self.engram_cpu_offload,
                 "vram_budget_gib": self.vram_budget_gib,
                 "hybrid_engine": {

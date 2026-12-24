@@ -401,6 +401,7 @@ def load_compact_edama_model(
         torch.cuda.empty_cache()
         model._compact_moe_info = {
             "mode": "bf16_full",
+            "model_dir": str(model_dir),
             "effective_budget_gib": effective_budget_gib,
             "gpu_moe_layers": 0,
             "cpu_moe_layers": 0,
@@ -498,6 +499,7 @@ def load_compact_edama_model(
 
     info: dict[str, Any] = {
         "mode": "int4_moe_compact",
+        "model_dir": str(model_dir),
         "group_size": group_size,
         "effective_budget_gib": effective_budget_gib,
         "headroom_gib": eff_headroom_gib,

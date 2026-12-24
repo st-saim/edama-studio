@@ -109,16 +109,17 @@ def _build_cpp_kernel() -> tuple[Path, str] | None:
         return out_path, "cpp"
 
     cmd = [compiler, "-O3", "-std=c++17", "-shared", "-fPIC"]
-    if platform.system().lower() != "darwin":
-        cmd.append("-fopenmp")
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
         cmd.extend(["-march=native"])
     cmd.extend([str(_CSRC_PATH), "-o", str(out_path)])
+    if platform.system().lower() != "windows":
+        cmd.append("-pthread")
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        # Retry portable build without -march=native or OpenMP flags if host compiler lacks them.
         fallback_cmd = [compiler, "-O3", "-std=c++17", "-shared", "-fPIC", str(_CSRC_PATH), "-o", str(out_path)]
+        if platform.system().lower() != "windows":
+            fallback_cmd.append("-pthread")
         res2 = subprocess.run(fallback_cmd, capture_output=True, text=True)
         if res2.returncode != 0:
             return None
@@ -207,6 +208,11 @@ def load_native_cpu_moe(force_rebuild: bool = False) -> NativeCpuMoeKernel | Non
             except OSError:
                 continue
 
+        print(
+            "[cpu-moe] no native compiler found (g++/clang++/cargo); using PyTorch fallback. "
+            "Install build-essential python3-dev on Ubuntu/WSL2 or Rust on Windows for native SIMD speed.",
+            flush=True,
+        )
         _CACHED_KERNEL = None
         return None
 
@@ -239,7 +245,8 @@ def _pytorch_ternary_cpu_fallback(
 ) -> torch.Tensor:
     out = torch.zeros_like(x_cpu, dtype=torch.float32)
     num_e = up_q2.shape[0]
-    for e_idx in range(num_e):
+    active_experts = [int(e) for e in torch.unique(top_k_idx_cpu).tolist() if 0 <= int(e) < num_e]
+    for e_idx in active_experts:
         pos_tok, pos_k = torch.where(top_k_idx_cpu == e_idx)
         if pos_tok.numel() == 0:
             continue
@@ -265,7 +272,8 @@ def _pytorch_int4_cpu_fallback(
 ) -> torch.Tensor:
     out = torch.zeros_like(x_cpu, dtype=torch.float32)
     num_e = up_packed.shape[0]
-    for e_idx in range(num_e):
+    active_experts = [int(e) for e in torch.unique(top_k_idx_cpu).tolist() if 0 <= int(e) < num_e]
+    for e_idx in active_experts:
         pos_tok, pos_k = torch.where(top_k_idx_cpu == e_idx)
         if pos_tok.numel() == 0:
             continue
@@ -391,7 +399,7 @@ def cpu_moe_int4_forward(
 def install_hybrid_cpu_moe_patches(
     model: nn.Module,
     num_threads: int | None = None,
-    max_cpu_batch_tokens: int = 1024,
+    max_cpu_batch_tokens: int = 16,
 ) -> dict[str, Any]:
     """Route CPU-offloaded MoE inference decode batches through native SIMD kernels."""
     kernel = load_native_cpu_moe()

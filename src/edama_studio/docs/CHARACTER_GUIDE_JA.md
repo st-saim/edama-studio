@@ -215,7 +215,7 @@ python -m edama_ft.train_lora \
 
 ### 外付け記憶 `EngramEdit` で設定を定着させる（LoRA 学習後の校正推奨）
 
-`./edama-kit/kit/examples/sample_character_lore.json` をコピーして自作キャラの `edits`・`eval_paraphrases`・`unrelated_controls` に書き換え、**未編集の `adapters/edama-rp-engram`** と学習済みの **`--lora ./my_char_lora`** を指定して注入します。`edit_engram_lore` は 1-gram 圧縮トークン経路と因果クロスアテンションを含むスパース差分（`ngram_delta` / `uni_delta`、合計約 2.5 MB）で更新するため、15 GiB GPU でも `headroom_gib=3.5` で 23/23 MoE 層を GPU に置いたまま実行できます。
+`./edama-kit/kit/examples/sample_character_lore.json` をコピーして自作キャラの `edits`（必要に応じて `eval_paraphrases`・`unrelated_controls`。省略時は自動補完）に書き換え、**未編集の `adapters/edama-rp-engram`** と学習済みの **`--lora ./my_char_lora`** を指定して注入します。`edit_engram_lore` は 1-gram 圧縮トークン経路と因果クロスアテンションを含むスパース差分（`ngram_delta` / `uni_delta`、合計約 2.5 MB）で更新するため、15 GiB GPU でも `headroom_gib=3.5` で 23/23 MoE 層を GPU に置いたまま実行できます。
 
 ```bash
 cp ./edama-kit/kit/examples/sample_character_lore.json ./my_character_lore.json

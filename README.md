@@ -65,15 +65,41 @@ flowchart LR
 
 ### 1. インストール
 
-Linux / WSL2 / Google Colab（`g++` OpenMP + AVX2 自動ビルド）または Windows（`cargo` があれば `rust_cpu_moe` の常駐スレッドプール DLL を自動ビルド）で動作します。ネイティブコンパイラがない環境では純 PyTorch フォールバックで動作します。
+#### Ubuntu / WSL2 / Google Colab（推奨）
+
+C++17 ネイティブ CPU-MoE カーネルと Triton Mamba カーネルに必要なビルドツールを先に入れてからインストールします。
 
 ```bash
+sudo apt-get update && sudo apt-get install -y build-essential python3-dev
 git clone https://github.com/yebisu0529-ship-it/edama-studio.git
 cd edama-studio
 pip install -e .
 ```
 
-Gemini 4 Neon でのキャラ会話合成スクリプトも使う場合は `pip install -e ".[neon]"` を実行します。
+`uv` を使う場合も同じ環境で `uv pip install -e .` を実行できます。
+
+#### Windows（PowerShell）
+
+通常の `uv pip install -e .` や `pip install -e .` では CPU 専用版の PyTorch が入ることがあるため、必ず CUDA 版（例 `cu128`）を明示指定してインストールします。
+
+```powershell
+git clone https://github.com/yebisu0529-ship-it/edama-studio.git
+cd edama-studio
+uv pip install --torch-backend=cu128 -e .
+```
+
+`pip` を使う場合は先に CUDA 版 PyTorch を入れます。
+
+```powershell
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install -e .
+```
+
+Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` および `mamba-ssm` ハブカーネルを自動でスキップし、PyTorch 参照実装へ安全にフォールバックします。Rust（`cargo`、`winget install Rustlang.Rustup`）または MinGW-w64 `g++` が PATH にある場合は、`rust_cpu_moe` / `edama_cpu_moe.cpp` を自動でネイティブ DLL ビルドします。ネイティブコンパイラがない環境でも、アクティブな Expert のみ計算する PyTorch フォールバックで動作します。
+
+- `EngramEdit` の編集元パスは、ロードしたモデル（Hugging Face キャッシュ内のスナップショットを含む）に同梱された `adapters/edama-rp-engram` を自動検出します。
+- `EngramEdit` の記憶 JSON は `{"edits": [{"system": "...", "prompt": "...", "answer": "..."}]}` だけでも実行できます。`eval_paraphrases` と `unrelated_controls` を省略すると、自動で `edits` と既定の一般知識コントロール 2 件を補完します。
+- Gemini 4 Neon でのキャラ会話合成スクリプトも使う場合は `pip install -e ".[neon]"` を実行します。
 
 ### 2. 起動
 
@@ -126,7 +152,7 @@ for chunk in stream:
 
 ## ディレクトリ構成
 
-- `csrc/edama_cpu_moe.cpp` は OpenMP + AVX2/FMA 対応の C++17 CPU-MoE カーネルです（Linux / WSL2 / macOS / Colab 向け）。
+- `csrc/edama_cpu_moe.cpp` は常駐 C++17 スレッドプール + AVX2/FMA 対応の CPU-MoE カーネルです（Linux / WSL2 / macOS / Colab 向け。PyTorch の OpenMP ランタイムとの競合を避けるため `-fopenmp` は使わず `-pthread` を使用）。
 - `rust_cpu_moe/` は外部クレート依存ゼロ・常駐スレッドプール搭載の Rust `cdylib` カーネルです（Windows `cargo` 向け）。
 - `src/edama_studio/` はハイブリッドパッチ (`cpu_moe.py`)、ランタイム状態管理 (`runtime.py`)、ストリーミング生成 (`generation.py`)、ゼロ依存 HTTP/SSE サーバー (`server.py`)、および Warm-Paper UI (`static/`) を収めています。
 - `src/edama_ft/` は `EdamaEngramSidecar`、`EngramEdit`、`Looped LoRA`、3 値化 / W4A8 / INT4 ローダー、キャラクターデータセット変換のランタイム群です。

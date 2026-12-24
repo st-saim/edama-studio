@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 from transformers import AutoTokenizer
 
+from edama_ft.character_dataset import normalize_lore_data
 from edama_ft.collator import render_prompt_for_inference
 from edama_ft.engram import EdamaEngramSidecar, _unwrap_backbone
 from edama_ft.looped_lora import load_lora_adapter
@@ -139,9 +140,10 @@ def edit_engram_lore(
     model.eval()
     sidecar.eval()
 
-    edit_pairs = [_build_edit_batch(e, tokenizer, dev) for e in lore_data["edits"]]
-    probe_pairs = [_build_edit_batch(e, tokenizer, dev) for e in lore_data.get("eval_paraphrases", lore_data["edits"])]
-    unrelated_pairs = [_build_edit_batch(e, tokenizer, dev) for e in lore_data.get("unrelated_controls", [])]
+    normalized_lore, _ = normalize_lore_data(lore_data)
+    edit_pairs = [_build_edit_batch(e, tokenizer, dev) for e in normalized_lore["edits"]]
+    probe_pairs = [_build_edit_batch(e, tokenizer, dev) for e in normalized_lore["eval_paraphrases"]]
+    unrelated_pairs = [_build_edit_batch(e, tokenizer, dev) for e in normalized_lore["unrelated_controls"]]
 
     detached_probe_nll, detached_probe_prob = _score_pairs(model, probe_pairs)
     detached_unrel_nll = _score_pairs(model, unrelated_pairs)[0] if unrelated_pairs else 0.0

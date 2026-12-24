@@ -471,6 +471,7 @@ def load_w4a8_edama_model(
     )
     info: dict[str, Any] = {
         "mode": "w4a8_g64_moe",
+        "model_dir": str(model_dir),
         "format_version": quant_cfg.get("format_version"),
         "weight_bits": 4,
         "activation_bits": 8,

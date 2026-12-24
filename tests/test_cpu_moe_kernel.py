@@ -102,7 +102,7 @@ def test_native_kernel_builds_and_matches_ternary_ref() -> None:
     ex.down_q2.copy_(dn_q2)
     ex.down_scales.copy_(dn_sc)
 
-    for t_dim in (1, 5):
+    for t_dim in (1, 5, 12):
         x = torch.randn(t_dim, cfg.hidden_size, dtype=torch.float32)
         idx = torch.randint(0, cfg.n_routed_experts, (t_dim, cfg.num_experts_per_tok), dtype=torch.long)
         if t_dim == 5:

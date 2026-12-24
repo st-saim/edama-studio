@@ -403,45 +403,102 @@ def _resolve_tokenizer(tokenizer_or_path: Any | None) -> Any | None:
     return tokenizer_or_path
 
 
-def validate_lore_data(lore_data: Any) -> dict[str, Any]:
+DEFAULT_UNRELATED_CONTROLS: tuple[dict[str, str], ...] = (
+    {
+        "system": "あなたは一般的なアシスタントです。",
+        "prompt": "日本の首都はどこですか？",
+        "answer": "日本の首都は東京です。",
+    },
+    {
+        "system": "あなたは一般的なアシスタントです。",
+        "prompt": "水の化学式は？",
+        "answer": "水の化学式はH2Oです。",
+    },
+)
+
+
+def _validate_lore_entries(
+    items: list[Any],
+    key: str,
+    lore_warnings: list[str],
+    *,
+    check_meta: bool,
+) -> list[dict[str, str]]:
+    cleaned: list[dict[str, str]] = []
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            raise ValueError(f"char_lore.json {key}[{idx}] must be an object.")
+        prompt = str(entry.get("prompt") or "").strip()
+        answer = str(entry.get("answer") or "").strip()
+        if not prompt:
+            raise ValueError(f"char_lore.json {key}[{idx}] missing non-empty 'prompt'.")
+        if not answer:
+            raise ValueError(f"char_lore.json {key}[{idx}] missing non-empty 'answer'.")
+        if "system" in entry and not isinstance(entry["system"], str):
+            raise ValueError(f"char_lore.json {key}[{idx}] 'system' must be a string.")
+        if check_meta and any(p in answer for p in META_LEAK_PHRASES):
+            lore_warnings.append(
+                f"char_lore.json の {key}[{idx}].answer に AI メタ発言表現が含まれている可能性があります。"
+            )
+        row: dict[str, str] = {"prompt": prompt, "answer": answer}
+        if "system" in entry:
+            row["system"] = str(entry["system"])
+        cleaned.append(row)
+    return cleaned
+
+
+def normalize_lore_data(lore_data: Any) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(lore_data, dict):
         raise ValueError("char_lore.json root must be a JSON object.")
-    required_lists = ("edits", "eval_paraphrases", "unrelated_controls")
     lore_warnings: list[str] = []
-    counts: dict[str, int] = {}
 
-    for key in required_lists:
-        items = lore_data.get(key)
-        if not isinstance(items, list):
-            raise ValueError(f"char_lore.json key {key!r} must be a list.")
-        if len(items) < 1:
-            raise ValueError(f"char_lore.json key {key!r} must contain at least 1 entry.")
-        for idx, entry in enumerate(items):
-            if not isinstance(entry, dict):
-                raise ValueError(f"char_lore.json {key}[{idx}] must be an object.")
-            prompt = str(entry.get("prompt") or "").strip()
-            answer = str(entry.get("answer") or "").strip()
-            if not prompt:
-                raise ValueError(f"char_lore.json {key}[{idx}] missing non-empty 'prompt'.")
-            if not answer:
-                raise ValueError(f"char_lore.json {key}[{idx}] missing non-empty 'answer'.")
-            if "system" in entry and not isinstance(entry["system"], str):
-                raise ValueError(f"char_lore.json {key}[{idx}] 'system' must be a string.")
-            if key in ("edits", "eval_paraphrases") and any(p in answer for p in META_LEAK_PHRASES):
-                lore_warnings.append(
-                    f"char_lore.json の {key}[{idx}].answer に AI メタ発言表現が含まれている可能性があります。"
-                )
-        counts[key] = len(items)
+    raw_edits = lore_data.get("edits")
+    if not isinstance(raw_edits, list):
+        raise ValueError("char_lore.json key 'edits' must be a list.")
+    if len(raw_edits) < 1:
+        raise ValueError("char_lore.json key 'edits' must contain at least 1 entry.")
+    edits = _validate_lore_entries(raw_edits, "edits", lore_warnings, check_meta=True)
 
-    if counts["unrelated_controls"] < 2:
+    raw_probes = lore_data.get("eval_paraphrases")
+    if raw_probes is None or (isinstance(raw_probes, list) and len(raw_probes) == 0):
+        probes = [dict(entry) for entry in edits]
         lore_warnings.append(
-            "char_lore.json の unrelated_controls は忘却防止のため 2 件以上（推奨 3〜5 件）を推奨します。"
+            "eval_paraphrases が省略されたため edits を検証用プローブとして自動補完しました。"
         )
+    elif not isinstance(raw_probes, list):
+        raise ValueError("char_lore.json key 'eval_paraphrases' must be a list.")
+    else:
+        probes = _validate_lore_entries(raw_probes, "eval_paraphrases", lore_warnings, check_meta=True)
+
+    raw_controls = lore_data.get("unrelated_controls")
+    if raw_controls is None or (isinstance(raw_controls, list) and len(raw_controls) == 0):
+        controls = [dict(entry) for entry in DEFAULT_UNRELATED_CONTROLS]
+        lore_warnings.append(
+            "unrelated_controls が省略されたため既定の一般知識コントロール 2 件を自動補完しました。"
+        )
+    elif not isinstance(raw_controls, list):
+        raise ValueError("char_lore.json key 'unrelated_controls' must be a list.")
+    else:
+        controls = _validate_lore_entries(raw_controls, "unrelated_controls", lore_warnings, check_meta=False)
+        if len(controls) < 2:
+            lore_warnings.append(
+                "char_lore.json の unrelated_controls は忘却防止のため 2 件以上（推奨 3〜5 件）を推奨します。"
+            )
+
+    normalized = dict(lore_data)
+    normalized["edits"] = edits
+    normalized["eval_paraphrases"] = probes
+    normalized["unrelated_controls"] = controls
+    return normalized, lore_warnings
+
+
+def validate_lore_data(lore_data: Any) -> dict[str, Any]:
+    normalized, lore_warnings = normalize_lore_data(lore_data)
     return {
         "valid": True,
-        "num_edits": counts["edits"],
-        "num_eval_paraphrases": counts["eval_paraphrases"],
-        "num_unrelated_controls": counts["unrelated_controls"],
+        "num_edits": len(normalized["edits"]),
+        "num_eval_paraphrases": len(normalized["eval_paraphrases"]),
+        "num_unrelated_controls": len(normalized["unrelated_controls"]),
         "warnings": lore_warnings,
     }
 
