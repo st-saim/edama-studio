@@ -507,8 +507,9 @@ def main() -> int:
     if args.lora is not None:
         model = load_lora_adapter(model, args.lora, is_trainable=False)
         print(f"[engram-edit] attached adapter from {args.lora}", flush=True)
+    dev = next(model.parameters()).device
     sidecar = EdamaEngramSidecar.from_pretrained(args.engram_dir, cpu_offload=False)
-    sidecar.move_to_device(torch.device("cuda:0"), dtype=torch.bfloat16)
+    sidecar.move_to_device(dev, dtype=torch.bfloat16)
 
     lore_data = json.loads(args.lore_json.read_text(encoding="utf-8"))
     report = edit_engram_lore(
@@ -522,7 +523,7 @@ def main() -> int:
         tune_projections=not args.no_tune_projections,
         eval_every=args.eval_every,
         rollback_on_degrade=not args.no_rollback,
-        device="cuda:0",
+        device=dev,
     )
     sidecar.save_pretrained(args.output_dir, dtype=torch.bfloat16)
     tokenizer.save_pretrained(args.output_dir)

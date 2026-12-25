@@ -17,6 +17,12 @@ from transformers import AutoTokenizer
 
 from edama_ft.character_dataset import build_character_dataset, classify_uploaded_character_files, validate_lore_data
 from edama_ft.compact_moe import load_compact_edama_model
+from edama_ft.device_utils import (
+    accelerator_memory_info,
+    default_accelerator_device,
+    empty_accelerator_cache,
+    is_gpu_device,
+)
 from edama_ft.engram import EdamaEngramSidecar, _unwrap_backbone
 from edama_ft.engram_edit import edit_engram_lore
 from edama_ft.looped_lora import detach_looped_lora, get_looped_lora_controller, load_lora_adapter
@@ -195,8 +201,7 @@ class RuntimeManager:
             self._layer_map = []
             self.prefix_cache.invalidate()
             gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            empty_accelerator_cache()
             self.state = RuntimeState.UNLOADED
             self.last_error = None
             return self.get_status()
@@ -231,7 +236,7 @@ class RuntimeManager:
             self.engram_cpu_offload = bool(engram_cpu_offload)
 
         try:
-            comp_dev = torch.device("cpu") if (cpu_only or not torch.cuda.is_available()) else torch.device("cuda:0")
+            comp_dev = default_accelerator_device(0, cpu_only=cpu_only)
             if preset is not None and preset.quant_kind in ("ternary", "w4a8", "bf16"):
                 qkind = None if preset.quant_kind == "bf16" else preset.quant_kind
             else:
@@ -344,9 +349,13 @@ class RuntimeManager:
                 ep = Path(clean_engram)
                 if not ep.is_dir():
                     raise FileNotFoundError(f"Engram ディレクトリが見つかりません: {clean_engram}")
+                base_dev = next(self.base_model_ref.parameters()).device
+                if base_dev.type == "mps":
+                    # Apple Silicon uses unified memory, so CPU offload only adds redundant copies.
+                    use_offload = False
                 sidecar = EdamaEngramSidecar.from_pretrained(ep, cpu_offload=use_offload)
-                if torch.cuda.is_available() and next(self.base_model_ref.parameters()).device.type == "cuda":
-                    sidecar.move_to_device(next(self.base_model_ref.parameters()).device, dtype=torch.bfloat16)
+                if is_gpu_device(base_dev):
+                    sidecar.move_to_device(base_dev, dtype=torch.bfloat16)
                 sidecar.eval()
                 self.sidecar = sidecar
                 self.engram_path = str(ep)
@@ -745,19 +754,7 @@ class RuntimeManager:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
-            gpu_info: dict[str, Any] = {"available": False}
-            if torch.cuda.is_available():
-                free_b, total_b = torch.cuda.mem_get_info(0)
-                alloc_b = torch.cuda.memory_allocated(0)
-                res_b = torch.cuda.memory_reserved(0)
-                gpu_info = {
-                    "available": True,
-                    "name": torch.cuda.get_device_name(0),
-                    "allocated_gib": round(alloc_b / (1024**3), 3),
-                    "reserved_gib": round(res_b / (1024**3), 3),
-                    "free_gib": round(free_b / (1024**3), 3),
-                    "total_gib": round(total_b / (1024**3), 3),
-                }
+            gpu_info = accelerator_memory_info()
             loop_ctrl = get_looped_lora_controller(self.model) if self.model is not None else None
             return {
                 "state": self.state.value,

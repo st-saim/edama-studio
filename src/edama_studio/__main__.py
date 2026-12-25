@@ -13,7 +13,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7860)
     p.add_argument("--gpu", type=int, default=0, help="Single GPU index (multi-GPU is disabled).")
-    p.add_argument("--cpu-only", action="store_true", help="Disable CUDA and run fully on CPU.")
+    p.add_argument("--cpu-only", action="store_true", help="Disable GPU (CUDA/MPS) and run fully on CPU.")
     p.add_argument("--preload", default=None, help="Optional HF repo ID, preset ID, or local model directory to preload.")
     p.add_argument("--vram-budget-gib", type=float, default=None, help="Target VRAM budget in GiB (e.g. 7.3 for 8GB GPUs).")
     p.add_argument("--headroom-gib", type=float, default=2.2)
@@ -48,6 +48,7 @@ def main() -> int:
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(int(args.gpu))
 
+    from edama_ft.device_utils import is_mps_available
     from edama_studio.runtime import RuntimeManager
     from edama_studio.server import create_studio_server
 
@@ -73,7 +74,7 @@ def main() -> int:
             headroom_gib=args.headroom_gib,
             lora_path=args.lora,
             engram_path=args.engram,
-            engram_cpu_offload=True,
+            engram_cpu_offload=args.cpu_only or not is_mps_available(),
             cpu_moe_threads=args.cpu_moe_threads,
             cpu_only=args.cpu_only,
         )

@@ -14,6 +14,13 @@ from huggingface_hub import snapshot_download
 from transformers import AutoConfig, AutoModelForCausalLM
 from transformers.activations import ACT2FN
 
+from edama_ft.device_utils import (
+    accelerator_budget_gib,
+    default_accelerator_device,
+    empty_accelerator_cache,
+    is_gpu_device,
+)
+
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
     "F32": torch.float32,
@@ -366,7 +373,7 @@ def load_compact_edama_model(
     if compute_device is not None:
         target_dev = torch.device(compute_device)
     else:
-        target_dev = torch.device(f"cuda:{device_index}" if torch.cuda.is_available() else "cpu")
+        target_dev = default_accelerator_device(device_index)
 
     if target_dev.type == "cuda":
         if device_index != 0:
@@ -376,6 +383,9 @@ def load_compact_edama_model(
         enforce_single_gpu0()
         free_gib = torch.cuda.mem_get_info(device_index)[0] / (1024**3)
         effective_budget_gib = free_gib if vram_budget_gib is None else float(vram_budget_gib)
+    elif target_dev.type == "mps":
+        rec_gib = accelerator_budget_gib(target_dev, device_index)
+        effective_budget_gib = rec_gib if vram_budget_gib is None else float(vram_budget_gib)
     else:
         effective_budget_gib = 16.0 if vram_budget_gib is None else float(vram_budget_gib)
 
@@ -432,13 +442,13 @@ def load_compact_edama_model(
     eff_headroom_gib = 0.0 if (non_expert_bytes < 100 * (1024**2) and effective_budget_gib < 1.0) else headroom_gib
     avail_for_moe_bytes = max(0.0, (effective_budget_gib - eff_headroom_gib) * (1024**3) - non_expert_bytes)
     num_gpu_moe = min(len(moe_layer_ids), int(avail_for_moe_bytes // max(1, per_moe_bytes)))
-    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe])
+    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe]) if is_gpu_device(target_dev) else set()
 
     quant_dev = target_dev
     experts_by_layer: dict[int, Int4NemotronHExperts] = {}
     loaded_slots: dict[int, set[tuple[int, str]]] = {}
     for layer_idx in moe_layer_ids:
-        on_gpu = (layer_idx in gpu_moe_set) and (target_dev.type == "cuda")
+        on_gpu = (layer_idx in gpu_moe_set) and is_gpu_device(target_dev)
         storage_dev = target_dev if on_gpu else torch.device("cpu")
         mod = Int4NemotronHExperts(
             config,
@@ -476,8 +486,8 @@ def load_compact_edama_model(
                 continue
             _set_nested_tensor(model, norm_key, raw_tensor, target_dev)
             del raw_tensor
-        if target_dev.type == "cuda":
-            torch.cuda.empty_cache()
+        if is_gpu_device(target_dev):
+            empty_accelerator_cache(target_dev)
         if len(shards) > 1:
             print(f"[compact-moe] streamed shard {shard_idx}/{len(shards)}: {shard_path.name}", flush=True)
 
@@ -505,17 +515,26 @@ def load_compact_edama_model(
         "headroom_gib": eff_headroom_gib,
         "non_expert_gib": non_expert_bytes / (1024**3),
         "per_moe_layer_gib": per_moe_bytes / (1024**3),
-        "gpu_moe_layers": len(gpu_moe_set) if target_dev.type == "cuda" else 0,
-        "cpu_moe_layers": len(moe_layer_ids) - (len(gpu_moe_set) if target_dev.type == "cuda" else 0),
+        "gpu_moe_layers": len(gpu_moe_set) if is_gpu_device(target_dev) else 0,
+        "cpu_moe_layers": len(moe_layer_ids) - (len(gpu_moe_set) if is_gpu_device(target_dev) else 0),
         "total_moe_layers": len(moe_layer_ids),
     }
     model._compact_moe_info = info
-    extra = (
-        f" | alloc={torch.cuda.memory_allocated(device_index) / (1024**3):.2f}GiB"
-        f" free={torch.cuda.mem_get_info(device_index)[0] / (1024**3):.2f}GiB"
-        if target_dev.type == "cuda"
-        else ""
-    )
+    if target_dev.type == "cuda":
+        extra = (
+            f" | alloc={torch.cuda.memory_allocated(device_index) / (1024**3):.2f}GiB"
+            f" free={torch.cuda.mem_get_info(device_index)[0] / (1024**3):.2f}GiB"
+        )
+    elif target_dev.type == "mps":
+        alloc_gib = (
+            torch.mps.current_allocated_memory() / (1024**3)
+            if hasattr(torch.mps, "current_allocated_memory")
+            else 0.0
+        )
+        rec_gib = accelerator_budget_gib(target_dev, device_index)
+        extra = f" | alloc={alloc_gib:.2f}GiB rec_max={rec_gib:.2f}GiB"
+    else:
+        extra = ""
     print(
         f"[compact-moe] ready: budget={effective_budget_gib:.2f}GiB non_expert={info['non_expert_gib']:.2f}GiB "
         f"moe_gpu={info['gpu_moe_layers']}/{info['total_moe_layers']} moe_cpu_pinned={info['cpu_moe_layers']} "

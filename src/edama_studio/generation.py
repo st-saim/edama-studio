@@ -11,6 +11,7 @@ import torch
 from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
 from edama_ft.collator import render_prompt_for_inference
+from edama_ft.device_utils import is_mps_available
 from edama_ft.engram import EdamaEngramSidecar
 from edama_ft.schema import ChatTurn
 from edama_studio.compaction import compact_rp_turns
@@ -354,6 +355,13 @@ def stream_chat_events(
     if torch.cuda.is_available():
         peak_alloc_gib = round(torch.cuda.max_memory_allocated(0) / (1024**3), 3)
         peak_res_gib = round(torch.cuda.max_memory_reserved(0) / (1024**3), 3)
+    elif is_mps_available():
+        if hasattr(torch.mps, "current_allocated_memory"):
+            peak_alloc_gib = round(torch.mps.current_allocated_memory() / (1024**3), 3)
+        if hasattr(torch.mps, "driver_allocated_memory"):
+            peak_res_gib = round(torch.mps.driver_allocated_memory() / (1024**3), 3)
+        else:
+            peak_res_gib = peak_alloc_gib
 
     stats = {
         "prompt_tokens": int(input_ids.shape[1]),

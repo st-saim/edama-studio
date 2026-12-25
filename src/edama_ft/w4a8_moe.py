@@ -23,6 +23,12 @@ from edama_ft.compact_moe import (
     _set_nested_tensor,
     dequantize_int4_per_group,
 )
+from edama_ft.device_utils import (
+    accelerator_budget_gib,
+    default_accelerator_device,
+    empty_accelerator_cache,
+    is_gpu_device,
+)
 
 W4A8_EXPERT_BUF_RE = re.compile(
     r"^model\.layers\.(?P<layer>\d+)\.mixer\.experts\.(?P<buf>up_packed|up_scales|down_packed|down_scales)$"
@@ -370,7 +376,7 @@ def load_w4a8_edama_model(
     if compute_device is not None:
         target_dev = torch.device(compute_device)
     else:
-        target_dev = torch.device(f"cuda:{device_index}" if torch.cuda.is_available() else "cpu")
+        target_dev = default_accelerator_device(device_index)
 
     if target_dev.type == "cuda":
         if device_index != 0:
@@ -380,6 +386,9 @@ def load_w4a8_edama_model(
         enforce_single_gpu0()
         free_gib = torch.cuda.mem_get_info(device_index)[0] / (1024**3)
         effective_budget_gib = free_gib if vram_budget_gib is None else float(vram_budget_gib)
+    elif target_dev.type == "mps":
+        rec_gib = accelerator_budget_gib(target_dev, device_index)
+        effective_budget_gib = rec_gib if vram_budget_gib is None else float(vram_budget_gib)
     else:
         effective_budget_gib = 15.0 if vram_budget_gib is None else float(vram_budget_gib)
 
@@ -410,12 +419,12 @@ def load_w4a8_edama_model(
     eff_headroom_gib = 0.0 if (non_expert_bytes < 100 * (1024**2) and effective_budget_gib < 1.0) else headroom_gib
     avail_for_moe_bytes = max(0.0, (effective_budget_gib - eff_headroom_gib) * (1024**3) - non_expert_bytes)
     num_gpu_moe = min(len(moe_layer_ids), int(avail_for_moe_bytes // max(1, per_moe_bytes)))
-    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe]) if target_dev.type == "cuda" else set()
+    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe]) if is_gpu_device(target_dev) else set()
 
     experts_by_layer: dict[int, W4A8NemotronHExperts] = {}
     loaded_bufs: dict[int, set[str]] = {}
     for layer_idx in moe_layer_ids:
-        on_gpu = (layer_idx in gpu_moe_set) and (target_dev.type == "cuda")
+        on_gpu = (layer_idx in gpu_moe_set) and is_gpu_device(target_dev)
         mod = W4A8NemotronHExperts(
             config,
             group_size=64,
@@ -442,8 +451,8 @@ def load_w4a8_edama_model(
                 continue
             _set_nested_tensor(model, norm_key, raw_tensor, target_dev)
             del raw_tensor
-        if target_dev.type == "cuda":
-            torch.cuda.empty_cache()
+        if is_gpu_device(target_dev):
+            empty_accelerator_cache(target_dev)
         if len(shards) > 1:
             print(f"[w4a8-moe] streamed shard {shard_idx}/{len(shards)}: {shard_path.name}", flush=True)
 
@@ -486,12 +495,21 @@ def load_w4a8_edama_model(
         "total_moe_layers": len(moe_layer_ids),
     }
     model._w4a8_moe_info = info
-    extra = (
-        f" | alloc={torch.cuda.memory_allocated(device_index) / (1024**3):.2f}GiB"
-        f" free={torch.cuda.mem_get_info(device_index)[0] / (1024**3):.2f}GiB"
-        if target_dev.type == "cuda"
-        else ""
-    )
+    if target_dev.type == "cuda":
+        extra = (
+            f" | alloc={torch.cuda.memory_allocated(device_index) / (1024**3):.2f}GiB"
+            f" free={torch.cuda.mem_get_info(device_index)[0] / (1024**3):.2f}GiB"
+        )
+    elif target_dev.type == "mps":
+        alloc_gib = (
+            torch.mps.current_allocated_memory() / (1024**3)
+            if hasattr(torch.mps, "current_allocated_memory")
+            else 0.0
+        )
+        rec_gib = accelerator_budget_gib(target_dev, device_index)
+        extra = f" | alloc={alloc_gib:.2f}GiB rec_max={rec_gib:.2f}GiB"
+    else:
+        extra = ""
     print(
         f"[w4a8-moe] ready: budget={effective_budget_gib:.2f}GiB act={act_backend} "
         f"non_expert={info['non_expert_gib']:.2f}GiB "
