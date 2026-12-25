@@ -16,6 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from edama_ft.compact_moe import Int4NemotronHExperts, dequantize_int4_per_group
+from edama_ft.mps_int4_kernel import is_mps_int4_kernel_available
 from edama_ft.mps_mamba2_kernel import install_mps_mamba2_patches, remove_mps_mamba2_patches
 from edama_ft.mps_ternary_kernel import is_mps_ternary_kernel_available
 from edama_ft.ternary_moe import TernaryNemotronHExperts, dequantize_ternary_q2
@@ -445,6 +446,8 @@ def install_hybrid_cpu_moe_patches(
     gpu_layers = 0
     cpu_layers = 0
     mps_ternary_layers = 0
+    mps_w4a8_layers = 0
+    mps_int4_layers = 0
     layer_residency: dict[str, str] = {}
 
     for name, mod in model.named_modules():
@@ -455,8 +458,14 @@ def install_hybrid_cpu_moe_patches(
             is_cpu = mod.up_q2.device.type == "cpu"
             if mod.up_q2.device.type == "mps":
                 mps_ternary_layers += 1
+        elif isinstance(mod, W4A8NemotronHExperts):
+            is_cpu = mod.up_packed.device.type == "cpu"
+            if mod.up_packed.device.type == "mps":
+                mps_w4a8_layers += 1
         else:
             is_cpu = mod.up_packed.device.type == "cpu"
+            if mod.up_packed.device.type == "mps":
+                mps_int4_layers += 1
         if not is_cpu:
             gpu_layers += 1
             layer_residency[name] = "gpu"
@@ -543,7 +552,8 @@ def install_hybrid_cpu_moe_patches(
 
         patched_layers += 1
 
-    mps_mamba2_layers = install_mps_mamba2_patches(model) if gpu_layers > 0 or mps_ternary_layers > 0 else 0
+    has_mps_moe = (mps_ternary_layers + mps_w4a8_layers + mps_int4_layers) > 0
+    mps_mamba2_layers = install_mps_mamba2_patches(model) if gpu_layers > 0 or has_mps_moe else 0
 
     if kernel is not None:
         backend_name = kernel.backend_name
@@ -552,9 +562,16 @@ def install_hybrid_cpu_moe_patches(
     else:
         backend_name = "pytorch_fallback"
     kernel_path = str(kernel.path) if kernel is not None else None
-    if cpu_layers == 0 and gpu_layers > 0 and mps_ternary_layers > 0 and is_mps_ternary_kernel_available():
-        backend_name = "metal_ternary+mamba2_fused" if mps_mamba2_layers > 0 else "metal_ternary_fused"
-        kernel_path = "torch.mps.compile_shader"
+    if cpu_layers == 0 and gpu_layers > 0:
+        if mps_ternary_layers > 0 and is_mps_ternary_kernel_available():
+            backend_name = "metal_ternary+mamba2_fused" if mps_mamba2_layers > 0 else "metal_ternary_fused"
+            kernel_path = "torch.mps.compile_shader"
+        elif mps_w4a8_layers > 0 and is_mps_int4_kernel_available():
+            backend_name = "metal_w4a8+mamba2_fused" if mps_mamba2_layers > 0 else "metal_w4a8_fused"
+            kernel_path = "torch.mps.compile_shader"
+        elif mps_int4_layers > 0 and is_mps_int4_kernel_available():
+            backend_name = "metal_int4+mamba2_fused" if mps_mamba2_layers > 0 else "metal_int4_fused"
+            kernel_path = "torch.mps.compile_shader"
 
     return {
         "backend": backend_name,

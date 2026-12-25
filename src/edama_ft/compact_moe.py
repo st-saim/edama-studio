@@ -20,6 +20,7 @@ from edama_ft.device_utils import (
     empty_accelerator_cache,
     is_gpu_device,
 )
+from edama_ft.mps_int4_kernel import mps_int4_moe_forward
 
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
@@ -176,6 +177,7 @@ class Int4NemotronHExperts(nn.Module):
         self.num_experts = int(config.n_routed_experts)
         self.input_dim = int(config.moe_latent_size if config.moe_latent_size is not None else config.hidden_size)
         self.intermediate_dim = int(config.moe_intermediate_size)
+        self._is_relu2 = config.mlp_hidden_act == "relu2"
         self.act_fn = ACT2FN[config.mlp_hidden_act]
         self.group_size = int(group_size)
         self.g_up = effective_group_size(self.input_dim, self.group_size)
@@ -246,6 +248,34 @@ class Int4NemotronHExperts(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return torch.zeros_like(hidden_states)
+        if (
+            not (torch.is_grad_enabled() and hidden_states.requires_grad)
+            and hidden_states.device.type == "mps"
+            and self.up_packed.device.type == "mps"
+            and self.g_up == 64
+            and self.g_down == 64
+        ):
+            metal_out = mps_int4_moe_forward(
+                hidden_states,
+                top_k_index,
+                top_k_weights,
+                self.up_packed,
+                self.up_scales,
+                self.down_packed,
+                self.down_scales,
+                is_relu2=self._is_relu2,
+                is_w4a8=False,
+                act_fn=self.act_fn,
+                num_experts=self.num_experts,
+                input_dim=self.input_dim,
+                intermediate_dim=self.intermediate_dim,
+                group_size=64,
+            )
+            if metal_out is not None:
+                return metal_out
+
         final_hidden_states = torch.zeros_like(hidden_states)
         with torch.no_grad():
             expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)

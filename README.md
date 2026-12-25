@@ -235,6 +235,28 @@ edama-studio --cpu-only --llama-server-url http://127.0.0.1:8080
 - **ローカル `Looped LoRA` 学習（MPS, `r=16, loops=3, seq=512`, 2 step）**: `59.05 s`、ピーク `11.55 GiB`（`train_loss: 2.6491 → 2.2888` / `val_loss: 2.7977 → 2.7617`）
 - **4 スロット Hybrid プレフィックスキャッシュ**: マルチターン 2 ターン目で `46/81` トークンヒット（`hit_rate=0.5974`）
 
+**全 6 モデル対応状況マトリクス（macOS / Apple Silicon）:**
+
+| プリセット / モデル | 形式 | macOS での実行方式 | Metal カーネル | 推奨メモリ | 実測 / 状態 |
+| --- | --- | --- | --- | --- | --- |
+| **`rp-ternary`**（厳密3値化・推奨） | `Q2_0` (`12.2 GiB`) | `Edama Studio` MPS（23/23 MoE 常駐） | `metal_ternary+mamba2_fused` | **24 GB+** | **実機 31B 検証済**（`42.5〜42.6 tok/s`, ピーク `12.06 GiB`, `EngramEdit` / `Looped LoRA` 可） |
+| **`rp-w4a8`** | Group-64 `INT4 × INT8` (`19.0 GiB`) | `Edama Studio` MPS（23/23 MoE 常駐） | `metal_w4a8+mamba2_fused` | **32 GB+**（24 GB では一部 CPU 退避） | **単層ベンチ検証済**（実サイズ 1 層 `T=1`: `10.76 → 0.35 ms`, **`31.0×`**, `T=43`: `193.76 → 6.73 ms`, **`28.8×`**, `rel_err=0.0083`）※実機 31B 重み DL 未計測 |
+| **`rp-bf16`**（フル + キット） | BF16 (`59.6 GiB`) → 起動時 `INT4` 化 | `Edama Studio` MPS（`compact_moe` 逐次 INT4 化） | `metal_int4+mamba2_fused` | **32 GB+** + 空きディスク `65 GB+` | **単層ベンチ検証済**（実サイズ 1 層 `T=1`: `10.98 → 0.33 ms`, **`33.0×`**, `T=43`: `197.71 → 6.58 ms`, **`30.0×`**, `rel_err=0.0055`）※実機 31B 重み DL 未計測 |
+| **`novel-bf16`**（小説） | BF16 (`58.3 GiB`) → 起動時 `INT4` 化 | `Edama Studio` MPS（`compact_moe` 逐次 INT4 化） | `metal_int4+mamba2_fused` | **32 GB+** + 空きディスク `65 GB+` | `rp-bf16` と同じ `Int4NemotronHExperts` 経路（※実機 31B 重み DL 未計測） |
+| **`rp-gguf`** | GGUF (`9.55〜30.9 GiB`) | `llama-server`（Metal）+ `--llama-server-url` プロキシ | `llama.cpp` Metal | **16 GB+**（`Q8_0` は 48 GB+ 推奨） | **実機検証済**（`MXFP4_MOE`: **`50.5 tok/s`**, Prompt `73.4 tok/s`）※`EngramEdit` / `Looped LoRA` 非対応 |
+| **`novel-gguf`** | GGUF `Q8_0` (`30.9 GiB`) | `llama-server`（Metal）+ `--llama-server-url` プロキシ | `llama.cpp` Metal | **48 GB+** | `rp-gguf` と同一ランタイム（※`EngramEdit` / `Looped LoRA` 非対応） |
+
+**非対応・制限事項（公式 CUDA 版との差異）:**
+
+- **16 GB Mac での PyTorch MPS 推論**: `rp-ternary`（`12.2 GiB`）でも OS メモリと合わせて上限ギリギリになりやすく非推奨です。16 GB 環境では `rp-gguf`（`TQ2_0-Ternary`, `9.55 GiB`）+ `llama.cpp`（Metal）を使ってください。
+- **BF16 フル精度（INT4 化なし ~60 GiB）のままのロード**: 96〜128 GB 級 Mac 以外では不可です。`Edama Studio` は自動で `compact_moe` による Group-64 INT4 化を行います。
+- **NVIDIA CUDA 専用機能（macOS 非対応 / 自動フォールバック）**:
+  - `mamba-ssm` / `causal-conv1d` CUDA カーネル（プリフィル・学習は PyTorch 参照実装。`T=1` デコードのみ Fused Metal で処理）
+  - `W4A8` の FP8 Tensor Core（`torch._scaled_mm`）→ 自動で `dynamic_int8_per_token` にフォールバック
+  - `pin_memory`、CUDA `fused` AdamW、マルチ GPU（`CUDA_VISIBLE_DEVICES`）
+- **対象モデル**: `NemotronHForCausalLM`（`edama-petit-0.1-31b-a3b` ファミリー）専用です。Llama / Qwen 等は非対応です。
+- **CLI 互換**: `edama_ft.infer` / `edama_ft.engram_edit` / `edama_ft.train_lora` も CUDA ハードコードを解除し、MPS でそのまま実行できるよう揃えています。
+
 ### 2. 起動
 
 8 GiB GPU で厳密 3 値化モデルを自動プリロードしてブラウザを開く例です。
@@ -294,7 +316,7 @@ for chunk in stream:
 - `rust_cpu_moe/` は外部クレート依存ゼロ・常駐スレッドプール搭載の Rust `cdylib` カーネルです（Windows `cargo` 向け）。
 - `src/edama_studio/` はハイブリッドパッチ (`cpu_moe.py`)、ランタイム状態管理 (`runtime.py`)、ストリーミング生成 (`generation.py`)、長文コンテキスト圧縮 (`compaction.py`)、Hybrid KV + Mamba-2 + Engram キャッシュ (`kv_cache.py`)、ゼロ依存 HTTP/SSE サーバー (`server.py`)、および Warm-Paper UI (`static/`) を収めています。
 - `src/edama_ft/` は `EdamaEngramSidecar`、`EngramEdit`、`Looped LoRA`、3 値化 / W4A8 / INT4 ローダー、キャラクターデータセット変換のランタイム群です。
-- `src/edama_ft/device_utils.py`・`src/edama_ft/mps_ternary_kernel.py`・`src/edama_ft/mps_mamba2_kernel.py` は Apple Silicon（MPS）共通デバイス処理と `torch.mps.compile_shader` ベースの Fused Metal カーネルです。
+- `src/edama_ft/device_utils.py`・`src/edama_ft/mps_ternary_kernel.py`・`src/edama_ft/mps_int4_kernel.py`・`src/edama_ft/mps_mamba2_kernel.py` は Apple Silicon（MPS）共通デバイス処理と `torch.mps.compile_shader` ベースの Fused Metal カーネルです。
 - `AI_AGENT_HOWTO_JA.md` と `CHARACTER_GUIDE_JA.md` はオリジナルキャラクター作成ガイド、`examples/` はサンプルデータです。
 
 ---
@@ -306,7 +328,7 @@ CUDA_VISIBLE_DEVICES="" pytest -v tests/
 ```
 
 - `test_cpu_moe_kernel.py`・`test_studio_server.py`・`test_compaction.py`・`test_kv_cache.py` の全 **`20 passed`** を WSL2 CPU 環境で確認しました。
-- macOS（Apple M4 Pro / MPS）では `test_mps_support.py` を含む全 **`27 passed`** を `pytest -v tests/` で確認しています。
+- macOS（Apple M4 Pro / MPS）では `test_mps_support.py`（Ternary / INT4 / W4A8 / Mamba-2 Metal カーネル検証含む）を含む全 **`33 passed`** を `pytest -v tests/` で確認しています。
 - Windows 上の Rust DLL ビルド（`cargo build --release --offline`）も通過しています。
 
 ---

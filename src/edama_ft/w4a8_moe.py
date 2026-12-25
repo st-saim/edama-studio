@@ -29,6 +29,7 @@ from edama_ft.device_utils import (
     empty_accelerator_cache,
     is_gpu_device,
 )
+from edama_ft.mps_int4_kernel import mps_int4_moe_forward
 
 W4A8_EXPERT_BUF_RE = re.compile(
     r"^model\.layers\.(?P<layer>\d+)\.mixer\.experts\.(?P<buf>up_packed|up_scales|down_packed|down_scales)$"
@@ -284,6 +285,7 @@ class W4A8NemotronHExperts(nn.Module):
         self.intermediate_dim = int(config.moe_intermediate_size)
         if self.input_dim % 64 != 0 or self.intermediate_dim % 64 != 0:
             raise ValueError(f"Expert dims ({self.input_dim}, {self.intermediate_dim}) must divide by 64")
+        self._is_relu2 = config.mlp_hidden_act == "relu2"
         self.act_fn = ACT2FN[config.mlp_hidden_act]
         self.group_size = 64
         self.prefer_fp8_tc = bool(prefer_fp8_tc)
@@ -332,6 +334,32 @@ class W4A8NemotronHExperts(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return torch.zeros_like(hidden_states)
+        if (
+            not (torch.is_grad_enabled() and hidden_states.requires_grad)
+            and hidden_states.device.type == "mps"
+            and self.up_packed.device.type == "mps"
+        ):
+            metal_out = mps_int4_moe_forward(
+                hidden_states,
+                top_k_index,
+                top_k_weights,
+                self.up_packed,
+                self.up_scales,
+                self.down_packed,
+                self.down_scales,
+                is_relu2=self._is_relu2,
+                is_w4a8=True,
+                act_fn=self.act_fn,
+                num_experts=self.num_experts,
+                input_dim=self.input_dim,
+                intermediate_dim=self.intermediate_dim,
+                group_size=64,
+            )
+            if metal_out is not None:
+                return metal_out
+
         final_hidden_states = torch.zeros_like(hidden_states)
         with torch.no_grad():
             expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)

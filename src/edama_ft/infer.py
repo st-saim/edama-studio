@@ -11,6 +11,7 @@ import torch
 from transformers import AutoTokenizer
 
 from edama_ft.collator import render_prompt_for_inference
+from edama_ft.device_utils import accelerator_memory_info, empty_accelerator_cache, is_mps_available
 from edama_ft.engram import EdamaEngramSidecar
 from edama_ft.looped_lora import detach_looped_lora, load_lora_adapter
 from edama_ft.schema import ChatTurn
@@ -169,7 +170,10 @@ def _eval_prompts_on_model(
     out: dict[str, str] = {}
     for idx, item in enumerate(EVAL_PROMPTS):
         torch.manual_seed(2026 + idx)
-        torch.cuda.manual_seed_all(2026 + idx)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(2026 + idx)
+        elif is_mps_available() and hasattr(torch.mps, "manual_seed"):
+            torch.mps.manual_seed(2026 + idx)
         turns = [ChatTurn.from_dict(t) for t in item["turns"]]
         text = generate_reply(
             model,
@@ -231,7 +235,7 @@ def _eval_base_and_loras(
         detach_looped_lora(m_novel)
         base = m_novel.unload()
         del m_novel
-        torch.cuda.empty_cache()
+        empty_accelerator_cache()
     if rp_lora:
         m_rp = load_lora_adapter(base, rp_lora)
         m_rp.eval()
@@ -272,7 +276,7 @@ def _eval_merged_variant(
     out[label] = _eval_prompts_on_model(label, model, tokenizer)
     if engram_dir:
         sidecar = EdamaEngramSidecar.from_pretrained(engram_dir, cpu_offload=engram_cpu_offload)
-        sidecar.move_to_device(torch.device("cuda:0"), dtype=torch.bfloat16)
+        sidecar.move_to_device(next(model.parameters()).device, dtype=torch.bfloat16)
         out[f"{label}_plus_engram"] = _eval_prompts_on_model(f"{label}_plus_engram", model, tokenizer, sidecar=sidecar)
         del sidecar
     _release_model_hooks(model)
@@ -283,10 +287,10 @@ def _eval_merged_variant(
 def _flush_vram(tag: str) -> None:
     gc.collect()
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        free_gib = torch.cuda.mem_get_info(0)[0] / (1024**3)
-        print(f"[vram] after {tag}: free={free_gib:.2f} GiB", flush=True)
+    empty_accelerator_cache()
+    mem = accelerator_memory_info()
+    if mem.get("available"):
+        print(f"[vram] after {tag}: free={mem['free_gib']:.2f} GiB", flush=True)
 
 
 def run_compare_suite(
@@ -415,7 +419,7 @@ def main() -> int:
     sidecar = None
     if args.engram:
         sidecar = EdamaEngramSidecar.from_pretrained(args.engram, cpu_offload=args.engram_cpu_offload)
-        sidecar.move_to_device(torch.device("cuda:0"), dtype=torch.bfloat16)
+        sidecar.move_to_device(next(model.parameters()).device, dtype=torch.bfloat16)
     turns = []
     if args.system:
         turns.append(ChatTurn(role="system", content=args.system))
