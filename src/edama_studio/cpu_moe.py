@@ -16,6 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from edama_ft.compact_moe import Int4NemotronHExperts, dequantize_int4_per_group
+from edama_ft.mps_mamba2_kernel import install_mps_mamba2_patches, remove_mps_mamba2_patches
 from edama_ft.mps_ternary_kernel import is_mps_ternary_kernel_available
 from edama_ft.ternary_moe import TernaryNemotronHExperts, dequantize_ternary_q2
 from edama_ft.w4a8_moe import W4A8NemotronHExperts
@@ -542,6 +543,8 @@ def install_hybrid_cpu_moe_patches(
 
         patched_layers += 1
 
+    mps_mamba2_layers = install_mps_mamba2_patches(model) if gpu_layers > 0 or mps_ternary_layers > 0 else 0
+
     if kernel is not None:
         backend_name = kernel.backend_name
     elif torch.cuda.is_available():
@@ -550,7 +553,7 @@ def install_hybrid_cpu_moe_patches(
         backend_name = "pytorch_fallback"
     kernel_path = str(kernel.path) if kernel is not None else None
     if cpu_layers == 0 and gpu_layers > 0 and mps_ternary_layers > 0 and is_mps_ternary_kernel_available():
-        backend_name = "metal_ternary_fused"
+        backend_name = "metal_ternary+mamba2_fused" if mps_mamba2_layers > 0 else "metal_ternary_fused"
         kernel_path = "torch.mps.compile_shader"
 
     return {
@@ -562,11 +565,13 @@ def install_hybrid_cpu_moe_patches(
         "gpu_moe_layers": gpu_layers,
         "cpu_moe_layers": cpu_layers,
         "patched_cpu_layers": patched_layers,
+        "mps_mamba2_layers": mps_mamba2_layers,
         "layer_residency": layer_residency,
     }
 
 
 def remove_hybrid_cpu_moe_patches(model: nn.Module) -> None:
+    remove_mps_mamba2_patches(model)
     for mod in model.modules():
         if getattr(mod, "_edama_hybrid_patched", False) and hasattr(mod, "_edama_orig_forward"):
             mod.forward = mod._edama_orig_forward

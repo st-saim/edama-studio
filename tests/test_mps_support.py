@@ -14,6 +14,11 @@ from edama_ft.device_utils import (
     is_mps_available,
 )
 from edama_ft.engram import EdamaEngramSidecar, EngramHyperConfig
+from edama_ft.mps_mamba2_kernel import (
+    install_mps_mamba2_patches,
+    is_mps_mamba2_kernel_available,
+    remove_mps_mamba2_patches,
+)
 from edama_ft.mps_ternary_kernel import is_mps_ternary_kernel_available, mps_ternary_moe_forward
 from edama_ft.ternary_moe import TernaryNemotronHExperts
 from edama_studio.runtime import RuntimeManager
@@ -184,3 +189,70 @@ def test_metal_ternary_moe_matches_reference(monkeypatch, t_dim):
     y = exp(h_grad, topk_idx, topk_w)
     y.sum().backward()
     assert h_grad.grad is not None and torch.isfinite(h_grad.grad).all()
+
+
+@pytest.mark.skipif(not is_mps_available(), reason="MPS not available")
+def test_metal_mamba2_multistep_decode_matches_reference(monkeypatch):
+    from transformers import DynamicCache
+    from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMamba2Mixer
+
+    assert is_mps_mamba2_kernel_available()
+    dev = torch.device("mps:0")
+    cfg = NemotronHConfig(
+        vocab_size=128,
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=256,
+        moe_shared_expert_intermediate_size=256,
+        num_hidden_layers=2,
+        layers_block_type=["linear_attention", "moe"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        mamba_num_heads=8,
+        mamba_head_dim=32,
+        ssm_state_size=64,
+        conv_kernel=4,
+        n_groups=2,
+        chunk_size=16,
+    )
+    torch.manual_seed(77)
+    mixer = NemotronHMamba2Mixer(cfg, layer_idx=0).to(device=dev, dtype=torch.bfloat16).eval()
+    x_pre = torch.randn(1, 12, cfg.hidden_size, device=dev, dtype=torch.bfloat16)
+    steps = [torch.randn(1, 1, cfg.hidden_size, device=dev, dtype=torch.bfloat16) for _ in range(5)]
+
+    # Reference run (unpatched)
+    c_ref = DynamicCache(config=cfg)
+    outs_ref = []
+    with torch.no_grad():
+        _ = mixer(x_pre, cache=c_ref)
+        for i, xt in enumerate(steps):
+            mask = torch.ones((1, 1), device=dev, dtype=torch.long)
+            outs_ref.append(mixer(xt, cache=c_ref, attention_mask=mask))
+    cs_ref = c_ref.get_conv_state(0, state_idx=0).clone()
+    rs_ref = c_ref.get_recurrent_state(0, state_idx=0).clone()
+
+    # Metal-patched run (including all-ones (1, 1) attention_mask like NemotronHModel passes)
+    monkeypatch.delenv("EDAMA_DISABLE_MPS_MAMBA2_KERNEL", raising=False)
+    assert install_mps_mamba2_patches(mixer) == 1
+    try:
+        c_met = DynamicCache(config=cfg)
+        outs_met = []
+        with torch.no_grad():
+            _ = mixer(x_pre, cache=c_met)
+            for i, xt in enumerate(steps):
+                mask = torch.ones((1, 1), device=dev, dtype=torch.long)
+                outs_met.append(mixer(xt, cache=c_met, attention_mask=mask))
+        cs_met = c_met.get_conv_state(0, state_idx=0)
+        rs_met = c_met.get_recurrent_state(0, state_idx=0)
+    finally:
+        remove_mps_mamba2_patches(mixer)
+
+    for i, (or_, om_) in enumerate(zip(outs_ref, outs_met)):
+        err = (om_.float() - or_.float()).abs().max().item()
+        assert torch.isfinite(om_).all()
+        assert err < 0.05, f"step {i} out max_err={err}"
+    assert (cs_met.float() - cs_ref.float()).abs().max().item() < 0.01
+    assert (rs_met.float() - rs_ref.float()).abs().max().item() < 0.05

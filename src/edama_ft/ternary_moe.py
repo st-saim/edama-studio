@@ -706,33 +706,6 @@ class TernaryNemotronHExperts(nn.Module):
         dev = hidden_states.device
         dt = hidden_states.dtype
         _, top_k = top_k_index.shape
-        with torch.no_grad():
-            flat_experts = top_k_index.reshape(-1)
-            valid_mask = (flat_experts >= 0) & (flat_experts < self.num_experts)
-            valid_e = flat_experts[valid_mask]
-            if valid_e.numel() == 0:
-                return hidden_states * 0.0
-            valid_pos = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
-            valid_tok = torch.div(valid_pos, top_k, rounding_mode="floor")
-            valid_k = valid_pos % top_k
-            valid_w = top_k_weights[valid_tok, valid_k]
-
-            order = torch.argsort(valid_e)
-            sorted_e = valid_e[order]
-            sorted_tok = valid_tok[order]
-            sorted_w = valid_w[order]
-            counts_cpu = torch.bincount(sorted_e, minlength=self.num_experts).cpu().tolist()
-
-            active: list[tuple[int, int, int]] = []
-            offset = 0
-            for e_idx, cnt in enumerate(counts_cpu):
-                if cnt > 0:
-                    active.append((e_idx, offset, cnt))
-                    offset += cnt
-            # Group experts with similar token counts to minimize bmm padding overhead.
-            active.sort(key=lambda item: item[2])
-
-        final_hidden_states = torch.zeros_like(hidden_states)
         buf_dev = self.up_q2.device
         up_src = self.trainable_up_scales if self.trainable_up_scales is not None else self.up_scales
         down_src = self.trainable_down_scales if self.trainable_down_scales is not None else self.down_scales
@@ -761,6 +734,34 @@ class TernaryNemotronHExperts(nn.Module):
             )
             if metal_out is not None:
                 return metal_out
+
+        with torch.no_grad():
+            flat_experts = top_k_index.reshape(-1)
+            valid_mask = (flat_experts >= 0) & (flat_experts < self.num_experts)
+            valid_e = flat_experts[valid_mask]
+            if valid_e.numel() == 0:
+                return hidden_states * 0.0
+            valid_pos = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+            valid_tok = torch.div(valid_pos, top_k, rounding_mode="floor")
+            valid_k = valid_pos % top_k
+            valid_w = top_k_weights[valid_tok, valid_k]
+
+            order = torch.argsort(valid_e)
+            sorted_e = valid_e[order]
+            sorted_tok = valid_tok[order]
+            sorted_w = valid_w[order]
+            counts_cpu = torch.bincount(sorted_e, minlength=self.num_experts).cpu().tolist()
+
+            active: list[tuple[int, int, int]] = []
+            offset = 0
+            for e_idx, cnt in enumerate(counts_cpu):
+                if cnt > 0:
+                    active.append((e_idx, offset, cnt))
+                    offset += cnt
+            # Group experts with similar token counts to minimize bmm padding overhead.
+            active.sort(key=lambda item: item[2])
+
+        final_hidden_states = torch.zeros_like(hidden_states)
 
         for start in range(0, len(active), self.expert_chunk_size):
             chunk = active[start : start + self.expert_chunk_size]
