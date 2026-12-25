@@ -151,6 +151,90 @@ Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` 
 - `EngramEdit` の記憶 JSON は `{"edits": [{"system": "...", "prompt": "...", "answer": "..."}]}` だけでも実行できます。`eval_paraphrases` と `unrelated_controls` を省略すると、自動で `edits` と既定の一般知識コントロール 2 件を補完します。
 - Gemini 4 Neon でのキャラ会話合成スクリプトも使う場合は `pip install -e ".[neon]"` を実行します。
 
+#### macOS（Apple Silicon / MPS）
+
+このブランチ（`feat/mps-support`）では、Apple Silicon Mac 向けの **PyTorch MPS 対応** と、`torch.mps.compile_shader` による **Fused Metal 3 値化 MoE / Mamba-2 `T=1` デコードカーネル** を同梱しています（Xcode や追加のビルドツールは不要）。
+
+- **推奨環境**: Apple Silicon（M1/M2/M3/M4）、ユニファイドメモリ **24 GB 以上**（`roleplay-ja-ternary` + `Engram` は MPS 上でピーク約 `12.06 GiB` で全 23/23 MoE 層を GPU 常駐可能）、Python `3.11〜3.14`、MPS / `torch.mps.compile_shader` 対応 PyTorch
+- Apple Silicon は CPU と GPU がユニファイドメモリを共有するため、ARM NEON オフロードではなく **全層 GPU 常駐＋Metal カーネル** で高速化する設計です。
+
+**インストール:**
+
+```bash
+git clone -b feat/mps-support https://github.com/st-saim/edama-studio.git
+cd edama-studio
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+> Homebrew の `python3` が `3.15` など新しい場合でホイール解決に失敗するときは、`python3.14 -m venv .venv` のように PyTorch arm64 ホイールがあるバージョンを指定してください。
+
+**起動（MPS GPU + Fused Metal カーネル）:**
+
+```bash
+PYTORCH_ENABLE_MPS_FALLBACK=1 edama-studio --preload rp-ternary --open-browser
+```
+
+- 起動すると `adapters/edama-rp-engram` を自動検出し、MPS ユニファイドメモリ上では `engram_cpu_offload` を自動で無効化して GPU 常駐させます。
+- `metal_ternary_fused`（`src/edama_ft/mps_ternary_kernel.py`）と Mamba-2 `T=1` デコードカーネル（`src/edama_ft/mps_mamba2_kernel.py`）が自動で有効化され、ステータス API の `backend` が `metal_ternary+mamba2_fused` になります。
+- 初回プリフィル時に `causal_conv1d_fn` / `mamba_chunk_scan_combined` の PyTorch リファレンスフォールバック通知が出ますが、**正常** です（1 トークンずつのデコード側は Fused Metal カーネルが処理します）。
+- 動作切り分け・フォールバック用オプション / 環境変数:
+  - `--cpu-only`: MPS を無効化し CPU + C++17 `.dylib` で実行
+  - `EDAMA_DISABLE_MPS_METAL_KERNEL=1`: Fused Metal 3 値化 MoE カーネルを無効化
+  - `EDAMA_DISABLE_MPS_MAMBA2_KERNEL=1`: Fused Metal Mamba-2 デコードカーネルを無効化
+
+**Mac ローカルでの `Looped LoRA` 学習例（MPS）:**
+
+```bash
+# 1. 口調データセットを変換
+PYTORCH_ENABLE_MPS_FALLBACK=1 python -m edama_ft.character_dataset \
+  --input ./char_dialogues.jsonl \
+  --profile ./character_profile.json \
+  --output-dir ./work_char/my_char \
+  --tokenizer StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary \
+  --max-seq-len 512
+
+# 2. Looped LoRA を MPS で学習
+PYTORCH_ENABLE_MPS_FALLBACK=1 python -m edama_ft.train_lora \
+  --base-model StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary \
+  --train-file ./work_char/my_char/char_train.jsonl \
+  --val-file ./work_char/my_char/char_val.jsonl \
+  --output-dir ./work_char/my_char/lora \
+  --low-vram --vram-budget-gib 32.0 \
+  --lora-r 32 --lora-alpha 64 --lora-loops 3 --max-seq-len 512 \
+  --batch-size 1 --grad-accum 4 --lr 2.5e-4 --max-steps 60 --eval-every 30 --resume
+```
+
+**`llama.cpp`（Metal GPU）とのプロキシ併用:**
+
+`EngramEdit` や `Looped LoRA` が不要で最高速のチャットのみ使いたい場合は、`llama.cpp` の Metal バックエンドを `Edama Studio` のコンテキスト圧縮プロキシ越しに利用できます。
+
+```bash
+# ターミナル 1: llama-server (Metal GPU)
+llama-server -m edama-petit-0.1-31b-a3b-roleplay-ja-MXFP4_MOE.gguf \
+  -ngl 99 -c 4096 --no-context-shift -ctk f16 -ctv f16 --port 8080 --jinja
+
+# ターミナル 2: Edama Studio 圧縮プロキシ
+edama-studio --cpu-only --llama-server-url http://127.0.0.1:8080
+```
+
+**Apple M4 Pro（48 GB）実測ベンチマーク:**
+
+`StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary`（23/23 MoE 常駐）+ 初期 `EdamaEngramSidecar`（`535 MB`）、macOS arm64、Python `3.14`、PyTorch `2.16.0` での実測です。
+
+| 構成 | バックエンド | TTFT | デコード速度 | 合計（お茶プロンプト） | ピークメモリ |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CPU（C++17 `.dylib`） | `cpp17+multithread` | — | ~0.23 tok/s (wall) | `51.21 s` | — |
+| MPS（素の PyTorch） | BF16 展開 | `5.01 s` | `2.27 tok/s` | `9.42 s` | `13.04 GiB` |
+| MPS + Metal 3 値化 MoE | `metal_ternary_fused` | `0.246 s` | `19.89〜22.11 tok/s` | `0.65 s` | `12.07 GiB` |
+| **MPS + MoE 同期除去 + Metal Mamba-2** | **`metal_ternary+mamba2_fused`** | **`0.292 s`** | **`42.53〜42.63 tok/s`** | **`0.48 s`** | **`12.06 GiB`** |
+
+- **Greedy（`temperature=0`）出力一致**: 2 プロンプト（お茶・古書店）で `metal_ternary+mamba2_fused` vs PyTorch 参照実装が **2/2 完全一致**（`40.51〜40.76 tok/s` vs `2.26〜2.29 tok/s`、TTFT `0.260〜0.324 s` vs `4.894〜5.211 s`）
+- **ライブ `EngramEdit`（MPS, 5 step）**: `235.35 s`（`lm_loss: 3.1085 → 0.5343` / `probe_nll: 2.0721 → 1.3787`）
+- **ローカル `Looped LoRA` 学習（MPS, `r=16, loops=3, seq=512`, 2 step）**: `59.05 s`、ピーク `11.55 GiB`（`train_loss: 2.6491 → 2.2888` / `val_loss: 2.7977 → 2.7617`）
+- **4 スロット Hybrid プレフィックスキャッシュ**: マルチターン 2 ターン目で `46/81` トークンヒット（`hit_rate=0.5974`）
+
 ### 2. 起動
 
 8 GiB GPU で厳密 3 値化モデルを自動プリロードしてブラウザを開く例です。
@@ -210,6 +294,7 @@ for chunk in stream:
 - `rust_cpu_moe/` は外部クレート依存ゼロ・常駐スレッドプール搭載の Rust `cdylib` カーネルです（Windows `cargo` 向け）。
 - `src/edama_studio/` はハイブリッドパッチ (`cpu_moe.py`)、ランタイム状態管理 (`runtime.py`)、ストリーミング生成 (`generation.py`)、長文コンテキスト圧縮 (`compaction.py`)、Hybrid KV + Mamba-2 + Engram キャッシュ (`kv_cache.py`)、ゼロ依存 HTTP/SSE サーバー (`server.py`)、および Warm-Paper UI (`static/`) を収めています。
 - `src/edama_ft/` は `EdamaEngramSidecar`、`EngramEdit`、`Looped LoRA`、3 値化 / W4A8 / INT4 ローダー、キャラクターデータセット変換のランタイム群です。
+- `src/edama_ft/device_utils.py`・`src/edama_ft/mps_ternary_kernel.py`・`src/edama_ft/mps_mamba2_kernel.py` は Apple Silicon（MPS）共通デバイス処理と `torch.mps.compile_shader` ベースの Fused Metal カーネルです。
 - `AI_AGENT_HOWTO_JA.md` と `CHARACTER_GUIDE_JA.md` はオリジナルキャラクター作成ガイド、`examples/` はサンプルデータです。
 
 ---
@@ -221,6 +306,7 @@ CUDA_VISIBLE_DEVICES="" pytest -v tests/
 ```
 
 - `test_cpu_moe_kernel.py`・`test_studio_server.py`・`test_compaction.py`・`test_kv_cache.py` の全 **`20 passed`** を WSL2 CPU 環境で確認しました。
+- macOS（Apple M4 Pro / MPS）では `test_mps_support.py` を含む全 **`27 passed`** を `pytest -v tests/` で確認しています。
 - Windows 上の Rust DLL ビルド（`cargo build --release --offline`）も通過しています。
 
 ---
