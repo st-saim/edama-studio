@@ -129,14 +129,20 @@
       training_lora: ["LoRA学習中", "pill-busy"],
       error: ["エラー", "pill-error"],
     };
-    const [txt, cls] = labelMap[st.state] || [st.state, "pill-muted"];
+    let [txt, cls] = labelMap[st.state] || [st.state, "pill-muted"];
+    if (st.state === "unloaded" && st.upstream_openai_url) {
+      txt = "外部プロキシ";
+      cls = "pill-ok";
+    }
     pill.textContent = txt;
     pill.className = `pill ${cls}`;
 
     const he = st.hybrid_engine || {};
-    $("backend-pill").textContent = he.backend
-      ? `${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}`
-      : "CPU-MoE 待機中";
+    $("backend-pill").textContent = st.upstream_openai_url
+      ? `llama-server | ${st.upstream_openai_url}`
+      : (he.backend
+          ? `${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}`
+          : "CPU-MoE 待機中");
 
     const gpu = st.gpu || {};
     if (gpu.available) {
@@ -150,9 +156,12 @@
       $("vram-fill").style.width = "0%";
     }
     const last = st.last_gen_stats || {};
+    const compTag = last.compacted
+      ? ` | 圧縮 ${(Number(last.raw_prompt_tokens || 0) / 1000).toFixed(1)}k→${(Number(last.prompt_tokens || 0) / 1000).toFixed(1)}k`
+      : "";
     $("tps-text").textContent = last.decode_tok_per_s
-      ? `decode ${last.decode_tok_per_s} tok/s (TTFT ${last.ttft_s || 0}s)`
-      : (last.tok_per_s ? `${last.tok_per_s} tok/s` : "");
+      ? `decode ${last.decode_tok_per_s} tok/s (TTFT ${last.ttft_s || 0}s)${compTag}`
+      : (last.tok_per_s ? `${last.tok_per_s} tok/s${compTag}` : compTag);
 
     const baseEngramInput = $("engram-base-dir");
     if (baseEngramInput) {
@@ -161,15 +170,44 @@
         : "自動検出（同梱アダプタ）";
     }
 
+    const kv = st.kv_cache || {};
+    const kvPct = Math.round(Number(kv.hit_rate || 0) * 100);
+    const kvText = kv.enabled === false
+      ? "KV オフ"
+      : `KV ${kvPct}% (${kv.prefix_hit_tokens || 0} tok | ${kv.slots_used || 0}/${kv.max_slots || 4})`;
+    const kvCls = kv.enabled === false ? "pill pill-muted" : (kv.prefix_hit_tokens > 0 ? "pill pill-ok" : "pill pill-outline");
+    ["rp-kv-badge", "eng-kv-badge"].forEach((bid) => {
+      const bel = $(bid);
+      if (bel) {
+        bel.textContent = kvText;
+        bel.className = kvCls;
+      }
+    });
+    const kvEnEl = $("eng-kv-enabled");
+    if (kvEnEl && document.activeElement !== kvEnEl && typeof kv.enabled === "boolean") {
+      kvEnEl.checked = kv.enabled;
+    }
+    const kvInt8El = $("eng-kv-int8");
+    if (kvInt8El && document.activeElement !== kvInt8El && typeof kv.compress_kv_int8 === "boolean") {
+      kvInt8El.checked = kv.compress_kv_int8;
+    }
+    const upEl = $("eng-upstream-url");
+    if (upEl && document.activeElement !== upEl) {
+      upEl.value = st.upstream_openai_url || "";
+    }
+
     $("eng-status-json").textContent = JSON.stringify(
       {
         state: st.state,
         model_id: st.model_id,
         model_format: st.model_format,
+        upstream_openai_url: st.upstream_openai_url,
         lora_path: st.lora_path,
         lora_loops: st.lora_loops,
         engram_path: st.engram_path,
         default_base_engram_dir: st.default_base_engram_dir,
+        compaction: st.compaction,
+        kv_cache: st.kv_cache,
         hybrid_engine: st.hybrid_engine,
         last_gen_stats: st.last_gen_stats,
         last_error: st.last_error,
@@ -447,6 +485,9 @@
             if (ev.content) pending.content = ev.content;
             if (ev.reasoning_content) pending.reasoning_content = ev.reasoning_content;
             renderRpMessages();
+            if (ev.stats?.compacted) {
+              showToast(`文脈を自動圧縮しました (${ev.stats.raw_prompt_tokens}→${ev.stats.prompt_tokens} tok / 退避 ${ev.stats.evicted_turns} ターン)`, 4000);
+            }
           }
         }
       );
@@ -531,6 +572,57 @@
       state.rpMessages = [];
       renderRpMessages();
     });
+    const compactSel = $("rp-compact-mode");
+    if (compactSel) {
+      compactSel.addEventListener("change", async () => {
+        const [mode, maxRaw] = compactSel.value.split(":");
+        try {
+          await apiJson("/api/compaction", {
+            method: "POST",
+            body: JSON.stringify({
+              enabled: mode !== "off",
+              mode,
+              rp_max_input_tokens: Number(maxRaw || 4096),
+            }),
+          });
+          showToast(mode === "off" ? "文脈圧縮をオフにしました" : `文脈圧縮を更新しました (${mode} / ${maxRaw} tok)`);
+          refreshStatus();
+        } catch (err) {
+          showToast(`圧縮設定エラー: ${err.message}`, 5000);
+        }
+      });
+    }
+    const compactBtn = $("btn-rp-compact-llm");
+    if (compactBtn) {
+      compactBtn.addEventListener("click", async () => {
+        if (state.rpMessages.length < 4) {
+          showToast("要約圧縮するには 4 ターン以上の会話が必要です");
+          return;
+        }
+        compactBtn.disabled = true;
+        showToast("古い会話を要約圧縮しています...", 5000);
+        try {
+          const payloadMsgs = [
+            { role: "system", content: $("rp-system").value.trim() },
+            ...state.rpMessages.map((m) => ({ role: m.role, content: m.content })),
+          ];
+          const res = await apiJson("/api/rp/compact", {
+            method: "POST",
+            body: JSON.stringify({ messages: payloadMsgs, keep_recent_turns: 6 }),
+          });
+          if (Array.isArray(res.messages)) {
+            state.rpMessages = res.messages;
+            renderRpMessages();
+          }
+          showToast(`要約圧縮完了（退避 ${res.stats?.evicted_turns || 0} ターン）`, 4500);
+          refreshStatus();
+        } catch (err) {
+          showToast(`要約圧縮エラー: ${err.message}`, 5000);
+        } finally {
+          compactBtn.disabled = false;
+        }
+      });
+    }
     $("rp-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -670,6 +762,70 @@
     });
 
     $("btn-eng-refresh").addEventListener("click", refreshStatus);
+
+    const clearKvFn = async () => {
+      try {
+        const res = await apiJson("/api/kv-cache", {
+          method: "POST",
+          body: JSON.stringify({ action: "clear" }),
+        });
+        if (res.status) renderStatus(res.status);
+        showToast("KV・SSM プレフィックスキャッシュを消去しました");
+      } catch (err) {
+        showToast(`KVクリアエラー (${err.message})`, 5000);
+      }
+    };
+    if ($("btn-rp-clear-kv")) $("btn-rp-clear-kv").addEventListener("click", clearKvFn);
+    if ($("btn-eng-clear-kv")) $("btn-eng-clear-kv").addEventListener("click", clearKvFn);
+
+    const updateKvCfgFn = async () => {
+      try {
+        const res = await apiJson("/api/kv-cache", {
+          method: "POST",
+          body: JSON.stringify({
+            enabled: $("eng-kv-enabled").checked,
+            compress_kv_int8: $("eng-kv-int8").checked,
+          }),
+        });
+        if (res.status) renderStatus(res.status);
+        showToast("KV キャッシュ設定を更新しました");
+      } catch (err) {
+        showToast(`KV設定エラー (${err.message})`, 5000);
+      }
+    };
+    if ($("eng-kv-enabled")) $("eng-kv-enabled").addEventListener("change", updateKvCfgFn);
+    if ($("eng-kv-int8")) $("eng-kv-int8").addEventListener("change", updateKvCfgFn);
+
+    if ($("btn-eng-apply-upstream")) {
+      $("btn-eng-apply-upstream").addEventListener("click", async () => {
+        try {
+          const rawUrl = $("eng-upstream-url").value.trim();
+          const res = await apiJson("/api/upstream", {
+            method: "POST",
+            body: JSON.stringify({ upstream_openai_url: rawUrl || null }),
+          });
+          if (res.status) renderStatus(res.status);
+          showToast(res.upstream_openai_url ? `外部 llama-server を設定しました (${res.upstream_openai_url})` : "外部 llama-server を解除しました");
+        } catch (err) {
+          showToast(`URL設定エラー (${err.message})`, 5000);
+        }
+      });
+    }
+    if ($("btn-eng-clear-upstream")) {
+      $("btn-eng-clear-upstream").addEventListener("click", async () => {
+        try {
+          $("eng-upstream-url").value = "";
+          const res = await apiJson("/api/upstream", {
+            method: "POST",
+            body: JSON.stringify({ upstream_openai_url: null }),
+          });
+          if (res.status) renderStatus(res.status);
+          showToast("外部 llama-server を解除しました");
+        } catch (err) {
+          showToast(`解除エラー (${err.message})`, 5000);
+        }
+      });
+    }
 
     $("btn-open-howto").addEventListener("click", async () => {
       $("howto-modal").classList.remove("hidden");

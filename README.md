@@ -57,7 +57,47 @@ flowchart LR
    - ベース 31B モデルを再読み込みせずに **`LoRA` / `Engram` を即時切替** でき、ライブ `EngramEdit` ボタンで口癖や固有名詞を書き込めます（`--lora` 装着時は自動で `steps=30 / lr=0.02 / lambda_anchor=2.0` と `eval_paraphrases` NLL 最良時点へのロールバックが有効）。
 3. **エンジン設定・OpenAI 互換 API（`エンジン設定・OpenAI API`）**
    - 6 種類の `StudioYebisu-ship-it` プリセット、VRAM バジェット選択（`6 GiB` / `8 GiB` / `12 GiB` / `16 GiB` / `24 GiB` / `自動`）、52 層ハイブリッド配置マップ（`linear_attention` / `full_attention` / `moe` GPU / `moe` CPU-SIMD / Engram Hook）を表示します。
+   - `EpochAnchorStore` 自動コンテキスト圧縮、`HybridPrefixCache` ヒット統計、および外部 `llama-server` 向け `--llama-server-url` プロキシ設定を管理できます（`POST /api/compaction`・`POST /api/rp/compact`・`POST /api/kv-cache`・`POST /api/upstream`）。
    - SillyTavern や OpenWebUI からそのまま接続できる `/v1/models` と `/v1/chat/completions`（`stream: true` SSE・`reasoning_content`・`repetition_penalty` 対応）を提供します。
+
+---
+
+## 長文コンテキスト圧縮と Hybrid KV + Mamba-2 + Engram キャッシュ
+
+### 2 万トークン超で文脈が崩れる原因
+
+`NemotronHForCausalLM`（52 層）は 23 層の Mamba-2 SSM 層（固定約 `47.3 MiB` の再帰状態）と 6 層の Full Attention 層（`num_key_value_heads=2`、`head_dim=128`、RoPE なしの NoPE）で構成されています。Full Attention 6 層全体の BF16/FP16 KV キャッシュは `6 KiB/token`（`4,096` トークンで `24.0 MiB`、`8,192` トークンで `48.0 MiB`）しか消費しません。
+
+- GGUF メタデータは `context_length = 262144` を宣言していますが、`llama.cpp` で `--context-shift` を有効にすると Attention KV の中間トークンだけが捨てられ、巻き戻せない Mamba-2 再帰状態と不整合が起きます。
+- `-ctk q4_0` や `-ctk q8_0` による KV 量子化は、削減量が `24 MiB` 未満である一方、2 KV ヘッドの NoPE 精度を落とします。
+- 2 万トークン超の生ログをそのまま流すと、学習時の `<= 4,096` トークン分布を超えて Mamba-2 の固定状態が薄まります。
+- SillyTavern の Author's Note のように履歴途中へ `role: "system"` を挟むと、`chat_template.jinja` が `System message must be at the beginning.` で失敗します。
+
+### Epoch-Anchored Hysteresis 圧縮（`src/edama_studio/compaction.py`）
+
+- RP と `/v1/chat/completions` は既定 `4,096` トークン（`--rp-max-context 4096`）、小説続きは既定 `6,144` トークン（`--novel-max-context 6144`）で自動圧縮します。圧縮モードは `--compaction-mode extractive|sliding|off` で選べます。
+- 上限超過時に `target_ratio=0.72` まで古いターンを退避し、`EpochAnchorStore` が要約アンカーを 8 から 12 ターン連続で固定してプレフィックス一致率を維持します。
+- 履歴途中の `role: "system"` メッセージは `[場面・進行メモ]` へ折り畳みます。過去ターンの `<think>...</think>` ブロックは除去し、OpenAI 配列形式の `content` も正規化します。単一のキャラカードが予算を超えた場合は先頭 `70%` と末尾 `30%` を保持します。
+
+### 4 スロット Hybrid KV + Mamba-2 + Engram プレフィックスキャッシュ（`src/edama_studio/kv_cache.py`）
+
+- `DynamicCache`（Attention KV 6 層と Mamba-2 23 層の `conv_states` / `recurrent_states`）および `EdamaEngramSidecar` のスライディング履歴を同期した状態で CPU RAM に保持します（`--kv-cache-slots 4`、`--no-kv-cache` で無効化）。
+- `--kv-snapshot-int8` を指定すると、CPU へ退避した Attention KV スナップショットをヘッド・トークン単位の対称 INT8 で圧縮します。
+- プロンプトを `<|im_start|>assistant\n` の直後で分割し（`len(prefix) <= len(full_ids) - 1`）、増分トークンだけを分割チャンク（CPU-MoE は `16` トークン、GPU は `512` トークン）でプリフィルします。
+
+### 外部 `llama.cpp`（`Q8_0.gguf` / `TQ2_0.gguf`）の推奨起動とプロキシ
+
+`llama-server` 単体で GGUF 版を使う場合は、コンテキスト長を絞ってシフトを無効化し、KV キャッシュを `f16` で固定します。長編小説では `-c 8192` を指定してください。
+
+```bash
+llama-server -m edama-petit-0.1-31b-a3b-roleplay-ja-Q8_0.gguf -c 4096 --no-context-shift -ctk f16 -ctv f16 --port 8080
+```
+
+モデル重みを二重に読み込まず圧縮だけを通すには、`--cpu-only --llama-server-url` を付けて起動します。`EpochAnchorStore` 圧縮、履歴途中 `system` の折り畳み、および `cache_prompt: true` / `id_slot: 0` のスロット再利用が有効になります。
+
+```bash
+edama-studio --cpu-only --llama-server-url http://127.0.0.1:8080
+```
 
 ---
 
@@ -145,8 +185,8 @@ for chunk in stream:
 | ロールプレイ `W4A8` | [`edama-petit-0.1-31b-a3b-roleplay-ja-w4a8`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-w4a8) | Group-64 INT4 × FP8/INT8 (19.0 GiB) | 対応（Engram + Looped LoRA） |
 | ロールプレイ BF16 + キット | [`edama-petit-0.1-31b-a3b-roleplay-character-lora-kit-ja`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-character-lora-kit-ja) | BF16 (59.6 GiB) | 対応（低VRAM時は自動INT4化） |
 | 日本語小説 BF16 | [`edama-petit-0.1-31b-a3b-novel-ja`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja) | BF16 (58.3 GiB) | 対応（低VRAM時は自動INT4化） |
-| ロールプレイ GGUF バンドル | [`edama-petit-0.1-31b-a3b-roleplay-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-gguf) | `TQ2_0`/`MXFP4_MOE`/`Q4_0`/`Q8_0` | 外部 `llama.cpp` 用 |
-| 日本語小説 GGUF `Q8_0` | [`edama-petit-0.1-31b-a3b-novel-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-gguf) | `Q8_0` (30.9 GiB) | 外部 `llama.cpp` 用 |
+| ロールプレイ GGUF バンドル | [`edama-petit-0.1-31b-a3b-roleplay-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-gguf) | `TQ2_0`/`MXFP4_MOE`/`Q4_0`/`Q8_0` | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
+| 日本語小説 GGUF `Q8_0` | [`edama-petit-0.1-31b-a3b-novel-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-gguf) | `Q8_0` (30.9 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
 
 ---
 
@@ -154,7 +194,7 @@ for chunk in stream:
 
 - `csrc/edama_cpu_moe.cpp` は常駐 C++17 スレッドプール + AVX2/FMA 対応の CPU-MoE カーネルです（Linux / WSL2 / macOS / Colab 向け。PyTorch の OpenMP ランタイムとの競合を避けるため `-fopenmp` は使わず `-pthread` を使用）。
 - `rust_cpu_moe/` は外部クレート依存ゼロ・常駐スレッドプール搭載の Rust `cdylib` カーネルです（Windows `cargo` 向け）。
-- `src/edama_studio/` はハイブリッドパッチ (`cpu_moe.py`)、ランタイム状態管理 (`runtime.py`)、ストリーミング生成 (`generation.py`)、ゼロ依存 HTTP/SSE サーバー (`server.py`)、および Warm-Paper UI (`static/`) を収めています。
+- `src/edama_studio/` はハイブリッドパッチ (`cpu_moe.py`)、ランタイム状態管理 (`runtime.py`)、ストリーミング生成 (`generation.py`)、長文コンテキスト圧縮 (`compaction.py`)、Hybrid KV + Mamba-2 + Engram キャッシュ (`kv_cache.py`)、ゼロ依存 HTTP/SSE サーバー (`server.py`)、および Warm-Paper UI (`static/`) を収めています。
 - `src/edama_ft/` は `EdamaEngramSidecar`、`EngramEdit`、`Looped LoRA`、3 値化 / W4A8 / INT4 ローダー、キャラクターデータセット変換のランタイム群です。
 - `AI_AGENT_HOWTO_JA.md` と `CHARACTER_GUIDE_JA.md` はオリジナルキャラクター作成ガイド、`examples/` はサンプルデータです。
 
@@ -163,11 +203,11 @@ for chunk in stream:
 ## テスト
 
 ```bash
-CUDA_VISIBLE_DEVICES="" pytest -v tests/test_cpu_moe_kernel.py tests/test_studio_server.py
+CUDA_VISIBLE_DEVICES="" pytest -v tests/
 ```
 
-- WSL2 上の C++17 OpenMP + AVX2/FMA 一致テスト・ハイブリッド autograd 保持テスト・Studio HTTP/SSE E2E テストは **`6 passed, 1 warning in 7.40s`** で通過しました。
-- Windows 上の Rust DLL ビルド（`cargo build --release --offline`）は **`1.63s`** で完了し、Ternary と W4A8 の解析値一致テストを通過しました。
+- `test_cpu_moe_kernel.py`・`test_studio_server.py`・`test_compaction.py`・`test_kv_cache.py` の全 **`20 passed`** を WSL2 CPU 環境で確認しました。
+- Windows 上の Rust DLL ビルド（`cargo build --release --offline`）も通過しています。
 
 ---
 

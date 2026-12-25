@@ -13,6 +13,8 @@ from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStr
 from edama_ft.collator import render_prompt_for_inference
 from edama_ft.engram import EdamaEngramSidecar
 from edama_ft.schema import ChatTurn
+from edama_studio.compaction import compact_rp_turns
+from edama_studio.kv_cache import HybridPrefixCache, cache_kwarg_name
 
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
@@ -166,17 +168,44 @@ def stream_chat_events(
     top_k: int = 20,
     repetition_penalty: float = 1.0,
     sidecar: EdamaEngramSidecar | None = None,
+    prefix_cache: HybridPrefixCache | None = None,
+    cpu_moe_layers: int = 0,
     abort_event: threading.Event | None = None,
     on_done_stats: Any = None,
+    compaction_stats: dict[str, Any] | None = None,
+    safety_max_input_tokens: int | None = 8192,
 ) -> Iterator[dict[str, Any]]:
+    active_turns = turns
+    active_compaction = compaction_stats
     prompt_text, start_in_think = build_generation_prompt(
-        turns,
+        active_turns,
         tokenizer,
         enable_thinking=enable_thinking,
         prefill_think=prefill_think,
     )
     dev = _model_input_device(model)
     encoded = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False)
+    if (
+        active_compaction is None
+        and safety_max_input_tokens is not None
+        and int(encoded["input_ids"].shape[1]) > int(safety_max_input_tokens)
+        and prefill_think is None
+    ):
+        comp_res = compact_rp_turns(
+            active_turns,
+            tokenizer,
+            max_input_tokens=int(safety_max_input_tokens),
+            mode="extractive",
+        )
+        active_turns = comp_res.turns
+        active_compaction = comp_res.stats.to_dict()
+        prompt_text, start_in_think = build_generation_prompt(
+            active_turns,
+            tokenizer,
+            enable_thinking=enable_thinking,
+            prefill_think=prefill_think,
+        )
+        encoded = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False)
     input_ids = encoded["input_ids"].to(dev)
     attn_mask = torch.ones_like(input_ids, dtype=torch.long)
 
@@ -214,6 +243,7 @@ def stream_chat_events(
 
     gen_error: list[BaseException] = []
     generated_token_count = [0]
+    kv_cache_stats: list[dict[str, Any] | None] = [None]
     t0 = time.perf_counter()
     t_first_token: float | None = None
     last_activity = t0
@@ -226,8 +256,28 @@ def stream_chat_events(
             with ctx, torch.no_grad():
                 if sidecar is not None:
                     sidecar.eval()
-                    sidecar.reset_state()
-                out = model.generate(**gen_kwargs)
+                run_kwargs = dict(gen_kwargs)
+                if prefix_cache is not None and prefix_cache.config.enabled:
+                    live_cache, _hit_tok, _new_tok, kv_st = prefix_cache.prepare_cache(
+                        model=model,
+                        tokenizer=tokenizer,
+                        prompt_text=prompt_text,
+                        full_input_ids=input_ids,
+                        sidecar=sidecar,
+                        cpu_moe_layers=cpu_moe_layers,
+                        abort_event=abort_event,
+                    )
+                    kv_cache_stats[0] = kv_st
+                    if abort_event is not None and abort_event.is_set():
+                        streamer.end()
+                        return
+                    run_kwargs[cache_kwarg_name(model)] = live_cache
+                else:
+                    if sidecar is not None:
+                        sidecar.reset_state()
+                    if prefix_cache is not None:
+                        kv_cache_stats[0] = prefix_cache.record_bypass(int(input_ids.shape[1]))
+                out = model.generate(**run_kwargs)
                 generated_token_count[0] = max(0, int(out.shape[1]) - int(input_ids.shape[1]))
         except BaseException as exc:
             gen_error.append(exc)
@@ -307,6 +357,13 @@ def stream_chat_events(
 
     stats = {
         "prompt_tokens": int(input_ids.shape[1]),
+        "raw_prompt_tokens": int(active_compaction["raw_prompt_tokens"]) if active_compaction else int(input_ids.shape[1]),
+        "compacted": bool(active_compaction.get("compacted", False)) if active_compaction else False,
+        "evicted_turns": int(active_compaction.get("evicted_turns", 0)) if active_compaction else 0,
+        "kept_turns": int(active_compaction.get("kept_turns", max(0, len(active_turns) - 1))) if active_compaction else max(0, len(active_turns) - 1),
+        "summary_tokens": int(active_compaction.get("summary_tokens", 0)) if active_compaction else 0,
+        "compaction": active_compaction,
+        "kv_cache": kv_cache_stats[0] if kv_cache_stats[0] is not None else (prefix_cache.get_stats() if prefix_cache is not None else None),
         "completion_tokens": int(approx_tok),
         "elapsed_s": round(elapsed, 3),
         "ttft_s": round(ttft_s, 3),

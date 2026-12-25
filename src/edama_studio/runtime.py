@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -24,7 +24,15 @@ from edama_ft.neon_character_kit import CharacterProfile, render_profile_system_
 from edama_ft.ternary_moe import load_ternary_edama_model
 from edama_ft.train_lora import _is_prequantized_model_ref
 from edama_ft.w4a8_moe import load_w4a8_edama_model
+from edama_studio.compaction import (
+    CompactionConfig,
+    EpochAnchorStore,
+    compact_rp_turns,
+    normalize_incoming_messages,
+    summarize_turns_with_llm,
+)
 from edama_studio.cpu_moe import install_hybrid_cpu_moe_patches, remove_hybrid_cpu_moe_patches
+from edama_studio.kv_cache import HybridPrefixCache, KVCacheConfig
 from edama_studio.presets import get_preset
 
 
@@ -94,6 +102,12 @@ class RuntimeManager:
         self.headroom_gib: float = 2.2
         self.hybrid_info: dict[str, Any] = {}
         self.last_gen_stats: dict[str, Any] = {}
+        self.compaction_config = CompactionConfig()
+        self.kv_cache_config = KVCacheConfig()
+        self.prefix_cache = HybridPrefixCache(self.kv_cache_config)
+        self.epoch_store = EpochAnchorStore()
+        self.upstream_openai_url: str | None = None
+        self.digest_cache: OrderedDict[str, str] = OrderedDict()
         self.jobs: dict[str, TrainingJob] = {}
         self._layer_map: list[dict[str, Any]] = []
 
@@ -150,6 +164,7 @@ class RuntimeManager:
             self.lora_path = lora_path
             self.engram_path = engram_path
             self.hybrid_info = install_hybrid_cpu_moe_patches(model, num_threads=cpu_moe_threads)
+            self.prefix_cache.invalidate()
             self._layer_map = self._compute_layer_map()
             self.state = RuntimeState.READY
             self.last_error = None
@@ -178,6 +193,7 @@ class RuntimeManager:
             self.engram_path = None
             self.hybrid_info = {}
             self._layer_map = []
+            self.prefix_cache.invalidate()
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -277,6 +293,7 @@ class RuntimeManager:
                         engram_path=engram_path,
                         engram_cpu_offload=engram_cpu_offload,
                     )
+                self.prefix_cache.invalidate()
                 self._layer_map = self._compute_layer_map()
                 self.state = RuntimeState.READY
                 return self.get_status()
@@ -335,6 +352,7 @@ class RuntimeManager:
                 self.sidecar = None
                 self.engram_path = None
 
+            self.prefix_cache.invalidate()
             self._layer_map = self._compute_layer_map()
             return self.get_status()
 
@@ -403,6 +421,7 @@ class RuntimeManager:
                 sidecar.eval()
                 self.sidecar = sidecar
                 self.engram_path = str(out_dir)
+                self.prefix_cache.invalidate()
                 self._layer_map = self._compute_layer_map()
                 self.state = RuntimeState.READY
             return {
@@ -591,6 +610,128 @@ class RuntimeManager:
         threading.Thread(target=_runner, daemon=True, name=job_id).start()
         return job.to_dict()
 
+    def update_compaction_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        mode: str | None = None,
+        rp_max_input_tokens: int | None = None,
+        novel_max_input_tokens: int | None = None,
+        target_ratio: float | None = None,
+        summary_budget_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if enabled is not None:
+                self.compaction_config.enabled = bool(enabled)
+            if mode is not None:
+                if mode not in ("extractive", "sliding", "off"):
+                    raise ValueError(f"Unsupported compaction mode: {mode!r}")
+                self.compaction_config.mode = mode  # type: ignore[assignment]
+                self.compaction_config.enabled = mode != "off"
+            if rp_max_input_tokens is not None:
+                self.compaction_config.rp_max_input_tokens = max(512, min(65536, int(rp_max_input_tokens)))
+            if novel_max_input_tokens is not None:
+                self.compaction_config.novel_max_input_tokens = max(512, min(65536, int(novel_max_input_tokens)))
+            if target_ratio is not None:
+                self.compaction_config.target_ratio = max(0.4, min(0.95, float(target_ratio)))
+            if summary_budget_tokens is not None:
+                self.compaction_config.summary_budget_tokens = max(64, min(2048, int(summary_budget_tokens)))
+            self.epoch_store.clear()
+            return self.compaction_config.to_dict()
+
+    def update_kv_cache_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        max_slots: int | None = None,
+        cpu_offload_snapshots: bool | None = None,
+        compress_kv_int8: bool | None = None,
+        prefill_chunk_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if enabled is not None:
+                self.kv_cache_config.enabled = bool(enabled)
+            if max_slots is not None:
+                self.kv_cache_config.max_slots = max(0, min(64, int(max_slots)))
+            if cpu_offload_snapshots is not None:
+                self.kv_cache_config.cpu_offload_snapshots = bool(cpu_offload_snapshots)
+            if compress_kv_int8 is not None:
+                self.kv_cache_config.compress_kv_int8 = bool(compress_kv_int8)
+            if prefill_chunk_tokens is not None:
+                self.kv_cache_config.prefill_chunk_tokens = max(0, min(8192, int(prefill_chunk_tokens)))
+            return self.prefix_cache.update_config(self.kv_cache_config)
+
+    def clear_kv_cache(self) -> dict[str, Any]:
+        with self._lock:
+            self.prefix_cache.invalidate()
+            return self.prefix_cache.get_stats()
+
+    def set_upstream_openai_url(self, url: str | None) -> str | None:
+        with self._lock:
+            clean = (url or "").strip().rstrip("/")
+            if not clean:
+                self.upstream_openai_url = None
+                return None
+            if not (clean.startswith("http://") or clean.startswith("https://")):
+                raise ValueError(f"Unsupported upstream URL scheme ({clean!r})")
+            for suffix in ("/v1/chat/completions", "/chat/completions", "/v1"):
+                if clean.endswith(suffix):
+                    clean = clean[: -len(suffix)].rstrip("/")
+                    break
+            self.upstream_openai_url = clean
+            return self.upstream_openai_url
+
+    def compact_rp_history_llm(self, raw_msgs: list[dict[str, Any]], keep_recent_turns: int = 6) -> dict[str, Any]:
+        with self._lock:
+            if self.model is None or self.tokenizer is None:
+                raise RuntimeError("モデルが読み込まれていません。")
+            norm_turns, stripped_think, folded_mid = normalize_incoming_messages(raw_msgs)
+            sys_turn = norm_turns[0]
+            history = norm_turns[1:]
+            if len(history) <= keep_recent_turns:
+                return {
+                    "summary": "",
+                    "messages": [t.to_dict() for t in history],
+                    "stats": {
+                        "compacted": False,
+                        "evicted_turns": 0,
+                        "kept_turns": len(history),
+                        "stripped_think_count": stripped_think,
+                        "folded_mid_system_count": folded_mid,
+                    },
+                }
+            evicted = history[:-keep_recent_turns]
+            kept = history[-keep_recent_turns:]
+            while len(kept) > 1 and kept[0].role == "assistant":
+                evicted.append(kept.pop(0))
+            model = self.model
+            tokenizer = self.tokenizer
+        summary = summarize_turns_with_llm(model, tokenizer, evicted, max_new_tokens=280)
+        digest_block = f"[これまでの会話の要約]\n{summary}" if summary else ""
+        comp_res = compact_rp_turns(
+            [sys_turn] + kept,
+            tokenizer,
+            max_input_tokens=self.compaction_config.rp_max_input_tokens,
+            target_ratio=self.compaction_config.target_ratio,
+            mode="sliding",
+            pinned_digest=digest_block,
+            digest_cache=self.digest_cache,
+        )
+        out_msgs: list[dict[str, str]] = []
+        if summary:
+            out_msgs.append({"role": "user", "content": f"[これまでの会話の要約]\n{summary}"})
+            out_msgs.append({"role": "assistant", "content": "承知しました。ここまでの経緯を踏まえて続けます。"})
+        out_msgs.extend(t.to_dict() for t in kept)
+        return {
+            "summary": summary,
+            "messages": out_msgs,
+            "stats": {
+                **comp_res.stats.to_dict(),
+                "evicted_turns": len(evicted),
+                "kept_turns": len(kept),
+            },
+        }
+
     def _detect_default_base_engram_dir(self) -> str | None:
         if self.resolved_model_dir is None:
             return None
@@ -631,6 +772,9 @@ class RuntimeManager:
                 },
                 "gpu": gpu_info,
                 "last_gen_stats": self.last_gen_stats,
+                "compaction": self.compaction_config.to_dict(),
+                "kv_cache": self.prefix_cache.get_stats(),
+                "upstream_openai_url": self.upstream_openai_url,
                 "layer_map": self._layer_map,
                 "work_dir": str(self.work_dir),
             }

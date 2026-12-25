@@ -342,7 +342,7 @@ class EdamaEngramLayer(nn.Module):
         use_session: bool = False,
     ) -> torch.Tensor:
         self._ensure_device(hidden_states.device)
-        use_prev = use_session and session is not None and raw_ids.shape[1] == 1
+        use_prev = use_session and session is not None and (self.layer_id in session.prev_compressed)
         prev_tok = session.prev_compressed.get(self.layer_id) if use_prev else None
         prev_conv = session.conv_states.get(self.layer_id) if use_prev else None
 
@@ -369,6 +369,7 @@ class EdamaEngramLayer(nn.Module):
         attn_active = self.attn_scale.requires_grad or float(self.attn_scale.detach().abs().item()) > 0.0
         if attn_active or use_session:
             bsz, seq_len, _ = normed_query.shape
+            attn_mask: torch.Tensor | None = None
             if use_prev and session is not None and self.layer_id in session.mem_keys:
                 k_all = torch.cat(
                     [session.mem_keys[self.layer_id].to(device=normed_key.device, dtype=target_dtype), normed_key],
@@ -393,8 +394,17 @@ class EdamaEngramLayer(nn.Module):
                 q_h = normed_query.view(bsz, seq_len, self.num_attn_heads, head_dim).transpose(1, 2)
                 k_h = k_all.view(bsz, k_all.shape[1], self.num_attn_heads, head_dim).transpose(1, 2)
                 v_h = v_all.view(bsz, v_all.shape[1], self.num_attn_heads, head_dim).transpose(1, 2)
+                if seq_len > 1 and k_all.shape[1] > seq_len:
+                    attn_mask = torch.ones(
+                        (seq_len, k_all.shape[1]),
+                        dtype=torch.bool,
+                        device=q_h.device,
+                    ).tril(diagonal=k_all.shape[1] - seq_len)
+                    is_causal_flag = False
+                elif use_prev and seq_len > 1 and k_all.shape[1] == seq_len:
+                    is_causal_flag = True
                 attn_out = (
-                    F.scaled_dot_product_attention(q_h, k_h, v_h, is_causal=is_causal_flag)
+                    F.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=attn_mask, is_causal=is_causal_flag)
                     .transpose(1, 2)
                     .reshape(bsz, seq_len, self.hidden_size)
                 )
@@ -481,9 +491,35 @@ class EdamaEngramSidecar(nn.Module):
         self._session.clear()
         self._current_ids = None
 
+    def clone_session(self, device: torch.device | str | None = None) -> EngramSessionState:
+        def _clone_map(src: dict[int, torch.Tensor]) -> dict[int, torch.Tensor]:
+            if device is None:
+                return {int(k): v.detach().clone() for k, v in src.items()}
+            target = torch.device(device)
+            return {int(k): v.detach().to(device=target).clone() for k, v in src.items()}
+
+        return EngramSessionState(
+            prev_compressed=_clone_map(self._session.prev_compressed),
+            conv_states=_clone_map(self._session.conv_states),
+            mem_keys=_clone_map(self._session.mem_keys),
+            mem_values=_clone_map(self._session.mem_values),
+        )
+
+    def restore_session(self, state: EngramSessionState, device: torch.device | str | None = None) -> None:
+        def _restore_map(src: dict[int, torch.Tensor]) -> dict[int, torch.Tensor]:
+            if device is None:
+                return {int(k): v.detach().clone() for k, v in src.items()}
+            target = torch.device(device)
+            return {int(k): v.detach().to(device=target).clone() for k, v in src.items()}
+
+        self._session = EngramSessionState(
+            prev_compressed=_restore_map(state.prev_compressed),
+            conv_states=_restore_map(state.conv_states),
+            mem_keys=_restore_map(state.mem_keys),
+            mem_values=_restore_map(state.mem_values),
+        )
+
     def set_current_input_ids(self, input_ids: torch.Tensor) -> None:
-        if not self.training and input_ids.shape[1] > 1:
-            self._session.clear()
         self._current_ids = input_ids
 
     def attach(self, model: nn.Module) -> EngramAttachment:
@@ -572,13 +608,15 @@ class EngramAttachment:
                     raw_ids = self.sidecar._current_ids
                     if raw_ids is None:
                         return args, kwargs
+                    cache_enabled = kwargs.get("use_cache") is not False
+                    use_sess = (not self.sidecar.training) and (not torch.is_grad_enabled()) and cache_enabled
                     if args:
                         hidden = args[0]
                         delta = el(
                             hidden,
                             raw_ids,
                             session=self.sidecar._session,
-                            use_session=not self.sidecar.training,
+                            use_session=use_sess,
                         )
                         return (hidden + delta,) + args[1:], kwargs
                     hidden = kwargs["hidden_states"]
@@ -586,7 +624,7 @@ class EngramAttachment:
                         hidden,
                         raw_ids,
                         session=self.sidecar._session,
-                        use_session=not self.sidecar.training,
+                        use_session=use_sess,
                     )
                     new_kwargs = dict(kwargs)
                     new_kwargs["hidden_states"] = hidden + delta

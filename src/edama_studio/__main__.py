@@ -20,6 +20,21 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--lora", default=None, help="Optional LoRA / Looped LoRA adapter directory.")
     p.add_argument("--engram", default=None, help="Optional EdamaEngramSidecar directory.")
     p.add_argument("--cpu-moe-threads", type=int, default=None)
+    p.add_argument("--rp-max-context", type=int, default=4096, help="Max input tokens for RP/OpenAI requests before compaction.")
+    p.add_argument("--novel-max-context", type=int, default=6144, help="Max input tokens for novel continuation before compaction.")
+    p.add_argument("--compaction-mode", choices=("extractive", "sliding", "off"), default="extractive")
+    p.add_argument(
+        "--llama-server-url",
+        default=None,
+        help="Optional external llama-server base URL for compacted GGUF proxy mode.",
+    )
+    p.add_argument("--no-kv-cache", action="store_true", help="Disable Hybrid KV and Mamba-2 prefix caching.")
+    p.add_argument("--kv-cache-slots", type=int, default=4, help="Number of LRU prefix cache slots (default 4).")
+    p.add_argument(
+        "--kv-snapshot-int8",
+        action="store_true",
+        help="Quantize CPU-offloaded Attention KV snapshots to symmetric per-head-token int8.",
+    )
     p.add_argument("--work-dir", default="./work_edama_studio")
     p.add_argument("--open-browser", action="store_true")
     return p.parse_args()
@@ -37,6 +52,19 @@ def main() -> int:
     from edama_studio.server import create_studio_server
 
     manager = RuntimeManager(work_dir=args.work_dir)
+    manager.update_compaction_config(
+        mode=args.compaction_mode,
+        rp_max_input_tokens=args.rp_max_context,
+        novel_max_input_tokens=args.novel_max_context,
+    )
+    manager.update_kv_cache_config(
+        enabled=not bool(args.no_kv_cache),
+        max_slots=args.kv_cache_slots,
+        compress_kv_int8=bool(args.kv_snapshot_int8),
+    )
+    if args.llama_server_url:
+        upstream = manager.set_upstream_openai_url(args.llama_server_url)
+        print(f"[edama-studio] upstream llama-server proxy active ({upstream})", flush=True)
     if args.preload:
         print(f"[edama-studio] preloading {args.preload} (vram_budget={args.vram_budget_gib}, cpu_only={args.cpu_only})", flush=True)
         status = manager.load_model(

@@ -165,8 +165,21 @@
             <div class="row-gap">
               <strong>キャラクター対話</strong>
               <label class="check-inline"><input id="rp-thinking" type="checkbox" /> 内心思考（&lt;think&gt;）</label>
+              <span id="rp-kv-badge" class="pill pill-outline" title="ハイブリッド KV + Mamba-2 + Engram プレフィックスキャッシュ">KV 0% (0/4)</span>
             </div>
             <div class="row-gap">
+              <label class="inline-num">文脈圧縮
+                <select id="rp-compact-mode" style="width:auto;padding:2px 6px;">
+                  <option value="extractive:4096" selected>自動圧縮 4k (推奨)</option>
+                  <option value="extractive:2048">高速 2k</option>
+                  <option value="extractive:6144">拡張 6k</option>
+                  <option value="extractive:8192">最大 8k</option>
+                  <option value="sliding:4096">スライディング 4k</option>
+                  <option value="off:4096">オフ</option>
+                </select>
+              </label>
+              <button id="btn-rp-compact-llm" class="btn btn-ghost btn-sm" title="古い履歴をモデル自身で短い箇条書きへ要約圧縮します">要約圧縮</button>
+              <button id="btn-rp-clear-kv" class="btn btn-ghost btn-sm" title="KV・Mamba-2 プレフィックスキャッシュを消去します">KVクリア</button>
               <label class="inline-num">temp <input id="rp-temp" type="number" step="0.05" min="0" max="2" value="0.7" /></label>
               <label class="inline-num">反復抑制 <input id="rp-rep" type="number" step="0.01" min="1.0" max="1.3" value="1.06" /></label>
               <label class="inline-num">最大 <input id="rp-max" type="number" step="32" min="64" max="2048" value="280" /></label>
@@ -260,17 +273,31 @@
           <div class="row-gap mt-md">
             <label class="check-inline"><input id="eng-cpu-only" type="checkbox" /> CPU のみで実行</label>
             <label class="check-inline"><input id="eng-offload-engram" type="checkbox" checked /> Engram を CPU RAM に置く</label>
+            <label class="check-inline"><input id="eng-kv-enabled" type="checkbox" checked /> KV/SSM プレフィックスキャッシュ</label>
+            <label class="check-inline"><input id="eng-kv-int8" type="checkbox" /> CPU スナップショット INT8 圧縮</label>
           </div>
 
           <div class="row-gap mt-md">
             <button id="btn-eng-load" class="btn btn-rp">モデルを読み込む</button>
             <button id="btn-eng-unload" class="btn btn-ghost">アンロード</button>
+            <button id="btn-eng-clear-kv" class="btn btn-ghost">KVクリア</button>
             <button id="btn-eng-refresh" class="btn btn-ghost">状態更新</button>
           </div>
           <pre id="eng-status-json" class="log-box mt-md"></pre>
         </div>
 
         <div class="stack-col">
+          <div class="card">
+            <h3 class="card-title">外部 llama-server URL (Q8_0.gguf 用)</h3>
+            <p class="hint">外部 <code>llama-server</code> を接続すると、ローカル PyTorch 未読込のまま 4k エポック固定文脈圧縮と <code>cache_prompt</code> 付きで中継します。</p>
+            <label class="label" for="eng-upstream-url">外部 llama-server URL (Q8_0.gguf 用)</label>
+            <input id="eng-upstream-url" type="text" placeholder="http://127.0.0.1:8080" />
+            <div class="row-gap mt-sm">
+              <button id="btn-eng-apply-upstream" class="btn btn-rp-outline btn-sm">URL を適用</button>
+              <button id="btn-eng-clear-upstream" class="btn btn-ghost btn-sm">解除</button>
+              <span id="eng-kv-badge" class="pill pill-outline">KV 0% (0/4)</span>
+            </div>
+          </div>
           <div class="card">
             <h3 class="card-title">52 層ハイブリッド配置マップ</h3>
             <p class="hint">青緑は Mamba-2、濃紺は Attention、朱は GPU 常駐 MoE、琥珀は CPU-SIMD MoE、枠付きは Engram フック装着層です。</p>
