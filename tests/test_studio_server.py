@@ -164,7 +164,13 @@ def test_studio_server_end_to_end(tmp_path: Path) -> None:
         assert status["layer_map"][1]["engram_hook"] is True
 
         presets = json.loads(urllib.request.urlopen(f"{base}/api/presets").read().decode("utf-8"))
-        assert len(presets["models"]) == 6
+        assert len(presets["models"]) == 10
+        assert {
+            "rp-ternary-abliterated",
+            "novel-bf16-abliterated",
+            "rp-gguf-abliterated",
+            "novel-gguf-abliterated",
+        } <= {m["id"] for m in presets["models"]}
 
         def _post_json(path: str, payload: dict) -> dict:
             req = urllib.request.Request(
