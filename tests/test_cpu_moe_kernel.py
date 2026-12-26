@@ -237,6 +237,7 @@ def test_prebuilt_windows_dll_present_and_rust_avx2_parity(monkeypatch) -> None:
 
 
 def test_rust_avx2_kernel_matches_ternary_and_int4_refs(monkeypatch) -> None:
+    import platform
     import shutil
     from edama_studio import cpu_moe
 
@@ -247,7 +248,8 @@ def test_rust_avx2_kernel_matches_ternary_and_int4_refs(monkeypatch) -> None:
     try:
         kern = load_native_cpu_moe(force_rebuild=True)
         assert kern is not None and "rust" in kern.backend_name
-        assert kern.has_avx2_fma is True
+        is_x86 = platform.machine().lower() in ("x86_64", "amd64", "x86")
+        assert kern.has_avx2_fma is is_x86
 
         cfg = _tiny_cfg()
         torch.manual_seed(61)
