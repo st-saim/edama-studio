@@ -232,7 +232,10 @@ class RuntimeManager:
 
         try:
             comp_dev = torch.device("cpu") if (cpu_only or not torch.cuda.is_available()) else torch.device("cuda:0")
-            qkind = _is_prequantized_model_ref(target_ref)
+            if preset is not None and preset.quant_kind in ("ternary", "w4a8", "bf16"):
+                qkind = None if preset.quant_kind == "bf16" else preset.quant_kind
+            else:
+                qkind = _is_prequantized_model_ref(target_ref)
             if qkind == "ternary":
                 model = load_ternary_edama_model(
                     target_ref,

@@ -8,6 +8,8 @@ target/
 *.so
 *.dll
 *.dylib
+!src/edama_studio/prebuilt/*.dll
+!src/edama_studio/prebuilt/*.sha256
 *.o
 *.obj
 *.lib

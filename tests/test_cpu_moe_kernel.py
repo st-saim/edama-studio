@@ -201,3 +201,89 @@ def test_hybrid_patch_inference_and_autograd_preservation() -> None:
 
     remove_hybrid_cpu_moe_patches(ex)
     assert not getattr(ex, "_edama_hybrid_patched", False)
+
+
+def test_prebuilt_windows_dll_present_and_rust_avx2_parity(monkeypatch) -> None:
+    from pathlib import Path
+    from edama_studio import cpu_moe
+
+    prebuilt = Path(cpu_moe.__file__).resolve().parent / "prebuilt" / "edama_cpu_moe_win_amd64.dll"
+    sha_file = Path(cpu_moe.__file__).resolve().parent / "prebuilt" / "edama_cpu_moe_win_amd64.sha256"
+    assert prebuilt.is_file() and prebuilt.stat().st_size > 10_000
+    assert sha_file.is_file() and len(sha_file.read_text(encoding="utf-8").strip()) == 12
+
+    # Explicitly passing kernel=None must stay on PyTorch fallback without re-loading a native library.
+    monkeypatch.setattr(cpu_moe, "load_native_cpu_moe", lambda **_kw: (_ for _ in ()).throw(AssertionError("should not load")))
+    cfg = _tiny_cfg()
+    torch.manual_seed(53)
+    ex = TernaryNemotronHExperts(cfg, storage_device="cpu", pin_memory=False)
+    up_w = torch.randn(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.hidden_size, dtype=torch.bfloat16) * 0.1
+    dn_w = torch.randn(cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size, dtype=torch.bfloat16) * 0.1
+    up_q2, up_sc, _ = solve_optimal_ternary_group64(up_w, group_size=64)
+    dn_q2, dn_sc, _ = solve_optimal_ternary_group64(dn_w, group_size=64)
+    ex.up_q2.copy_(up_q2)
+    ex.up_scales.copy_(up_sc)
+    ex.down_q2.copy_(dn_q2)
+    ex.down_scales.copy_(dn_sc)
+    x = torch.randn(2, cfg.hidden_size, dtype=torch.float32)
+    idx = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.long)
+    w = torch.full((2, 3), 1.0 / 3.0, dtype=torch.float32)
+    ref = _ref_ternary(ex, x, idx, w)
+    got_fb = cpu_moe_ternary_forward(
+        x, idx, w, ex.up_q2, ex.up_scales, ex.down_q2, ex.down_scales,
+        is_relu2=True, act_fn=ex.act_fn, num_threads=2, kernel=None,
+    )
+    assert torch.allclose(got_fb, ref, atol=2e-3, rtol=2e-3)
+
+
+def test_rust_avx2_kernel_matches_ternary_and_int4_refs(monkeypatch) -> None:
+    import shutil
+    from edama_studio import cpu_moe
+
+    if shutil.which("cargo") is None:
+        pytest.skip("cargo not installed")
+    monkeypatch.setenv("EDAMA_CPU_MOE_BACKEND", "rust")
+    monkeypatch.setattr(cpu_moe, "_CACHED_KERNEL", False)
+    try:
+        kern = load_native_cpu_moe(force_rebuild=True)
+        assert kern is not None and "rust" in kern.backend_name
+        assert kern.has_avx2_fma is True
+
+        cfg = _tiny_cfg()
+        torch.manual_seed(61)
+        up_w = torch.randn(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.hidden_size, dtype=torch.bfloat16) * 0.1
+        dn_w = torch.randn(cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size, dtype=torch.bfloat16) * 0.1
+        up_q2, up_sc, _ = solve_optimal_ternary_group64(up_w, group_size=64)
+        dn_q2, dn_sc, _ = solve_optimal_ternary_group64(dn_w, group_size=64)
+        ex_t = TernaryNemotronHExperts(cfg, storage_device="cpu", pin_memory=False)
+        ex_t.up_q2.copy_(up_q2)
+        ex_t.up_scales.copy_(up_sc)
+        ex_t.down_q2.copy_(dn_q2)
+        ex_t.down_scales.copy_(dn_sc)
+        x = torch.randn(5, cfg.hidden_size, dtype=torch.float32)
+        idx = torch.randint(0, cfg.n_routed_experts, (5, cfg.num_experts_per_tok), dtype=torch.long)
+        w = torch.rand(5, cfg.num_experts_per_tok, dtype=torch.float32)
+        w = w / w.sum(dim=-1, keepdim=True)
+        got_t = cpu_moe_ternary_forward(
+            x, idx, w, ex_t.up_q2, ex_t.up_scales, ex_t.down_q2, ex_t.down_scales,
+            is_relu2=True, act_fn=ex_t.act_fn, num_threads=4, kernel=kern,
+        )
+        assert torch.allclose(got_t, _ref_ternary(ex_t, x, idx, w), atol=2e-3, rtol=2e-3)
+
+        up_p, up_is, _ = solve_optimal_int4_group64(up_w, group_size=64)
+        dn_p, dn_is, _ = solve_optimal_int4_group64(dn_w, group_size=64)
+        for is_w4a8 in (False, True):
+            cls = W4A8NemotronHExperts if is_w4a8 else Int4NemotronHExperts
+            ex_i = cls(cfg, storage_device="cpu", pin_memory=False)
+            ex_i.up_packed.copy_(up_p)
+            ex_i.up_scales.copy_(up_is)
+            ex_i.down_packed.copy_(dn_p)
+            ex_i.down_scales.copy_(dn_is)
+            got_i = cpu_moe_int4_forward(
+                x, idx, w, ex_i.up_packed, ex_i.up_scales, ex_i.down_packed, ex_i.down_scales,
+                is_relu2=True, is_w4a8=is_w4a8, act_fn=ex_i.act_fn, num_threads=4, kernel=kern,
+            )
+            assert torch.allclose(got_i, _ref_int4(ex_i, x, idx, w, is_w4a8=is_w4a8), atol=3e-3, rtol=3e-3)
+    finally:
+        monkeypatch.delenv("EDAMA_CPU_MOE_BACKEND", raising=False)
+        monkeypatch.setattr(cpu_moe, "_CACHED_KERNEL", False)

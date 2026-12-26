@@ -143,8 +143,10 @@ pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install -e .
 ```
 
-Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` および `mamba-ssm` ハブカーネルを自動でスキップし、PyTorch 参照実装へ安全にフォールバックします。Rust（`cargo`、`winget install Rustlang.Rustup`）または MinGW-w64 `g++` が PATH にある場合は、`rust_cpu_moe` / `edama_cpu_moe.cpp` を自動でネイティブ DLL ビルドします。ネイティブコンパイラがない環境でも、アクティブな Expert のみ計算する PyTorch フォールバックで動作します。
+Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` および `mamba-ssm` ハブカーネルを自動でスキップし、PyTorch 参照実装へ安全にフォールバックします。また x86_64 Windows 向けに静的 CRT リンク済みのネイティブ AVX2+FMA CPU-MoE DLL（`src/edama_studio/prebuilt/edama_cpu_moe_win_amd64.dll`、`rust-cdylib+avx2+fma+multithread`）を同梱しているため、Rust や C++ コンパイラを入れずにそのまま高速動作します。
 
+- `EDAMA_CPU_MOE_BACKEND=pytorch` はフォールバックの計測用です。通常利用時は未設定（または `auto`）にしてください。`pytorch` を指定したまま CUDA / ROCm GPU で実行した場合も、CPU FP32 展開ではなく pinned PCIe 経由のアクティブ Expert GPU `bmm` へ委譲します。
+- モデルを再ダウンロード・更新する場合は、`huggingface_hub >= 1.0` に同梱される `hf` コマンドを使います（Windows は `hf.exe`）。例として `hf download StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary --force-download` を実行します。
 - `EngramEdit` の編集元パスは、ロードしたモデル（Hugging Face キャッシュ内のスナップショットを含む）に同梱された `adapters/edama-rp-engram` を自動検出します。
 - `EngramEdit` の記憶 JSON は `{"edits": [{"system": "...", "prompt": "...", "answer": "..."}]}` だけでも実行できます。`eval_paraphrases` と `unrelated_controls` を省略すると、自動で `edits` と既定の一般知識コントロール 2 件を補完します。
 - Gemini 4 Neon でのキャラ会話合成スクリプトも使う場合は `pip install -e ".[neon]"` を実行します。

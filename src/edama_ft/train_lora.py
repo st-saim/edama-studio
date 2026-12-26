@@ -331,6 +331,8 @@ def activate_hub_mamba_kernels() -> dict[str, str]:
 
 
 def _is_prequantized_model_ref(model_name: str) -> str | None:
+    import re
+
     local_dir = Path(model_name)
     if local_dir.is_dir():
         if (local_dir / "ternary_quant_config.json").is_file():
@@ -338,12 +340,27 @@ def _is_prequantized_model_ref(model_name: str) -> str | None:
         if (local_dir / "w4a8_quant_config.json").is_file():
             return "w4a8"
         return None
+    lower = model_name.lower()
+    if lower.endswith(".gguf") or lower.endswith("-gguf"):
+        return None
     if "/" in model_name:
-        lower = model_name.lower()
-        if lower.endswith("-ternary"):
-            return "ternary"
-        if lower.endswith("-w4a8"):
-            return "w4a8"
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            for cfg_file, kind in (
+                ("ternary_quant_config.json", "ternary"),
+                ("w4a8_quant_config.json", "w4a8"),
+            ):
+                cached = try_to_load_from_cache(model_name, cfg_file)
+                if isinstance(cached, str) and Path(cached).is_file():
+                    return kind
+        except Exception:
+            pass
+    repo_tail = model_name.rsplit("/", 1)[-1].lower()
+    if re.search(r"(?:^|[-_])ternary(?:$|[-_])", repo_tail):
+        return "ternary"
+    if re.search(r"(?:^|[-_])w4a8(?:$|[-_])", repo_tail):
+        return "w4a8"
     return None
 
 

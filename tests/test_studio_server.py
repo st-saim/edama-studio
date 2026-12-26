@@ -449,3 +449,35 @@ def test_community_fixes_kernel_guard_optional_lore_autodetect_and_sse_error(tmp
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_prequantized_model_ref_and_preset_quant_kind(tmp_path: Path, monkeypatch) -> None:
+    import huggingface_hub
+    from edama_ft.train_lora import _is_prequantized_model_ref
+    from edama_studio.presets import get_preset
+
+    assert get_preset("rp-ternary").quant_kind == "ternary"
+    assert get_preset("rp-ternary-abliterated").quant_kind == "ternary"
+    assert get_preset("rp-w4a8").quant_kind == "w4a8"
+    assert get_preset("rp-bf16").quant_kind == "bf16"
+    assert get_preset("novel-bf16").quant_kind == "bf16"
+    assert get_preset("novel-bf16-abliterated").quant_kind == "bf16"
+    assert get_preset("rp-gguf-abliterated").quant_kind == "gguf"
+
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda *_a, **_kw: None)
+    assert _is_prequantized_model_ref("StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary") == "ternary"
+    assert _is_prequantized_model_ref("StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated") == "ternary"
+    assert _is_prequantized_model_ref("StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-w4a8") == "w4a8"
+    assert _is_prequantized_model_ref("StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated") is None
+    assert _is_prequantized_model_ref("StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated") is None
+    assert _is_prequantized_model_ref("StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf") is None
+
+    # Local HF cache metadata hit detects prequantized repos regardless of naming.
+    cached_cfg = tmp_path / "ternary_quant_config.json"
+    cached_cfg.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo, fn: str(cached_cfg) if (repo == "org/custom-name" and fn == "ternary_quant_config.json") else None,
+    )
+    assert _is_prequantized_model_ref("org/custom-name") == "ternary"

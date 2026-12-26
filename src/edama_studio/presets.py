@@ -17,6 +17,7 @@ class ModelPreset:
     supports_engram: bool
     supports_looped_lora: bool
     summary: str
+    quant_kind: str = "bf16"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -35,6 +36,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=True,
         supports_looped_lora=True,
         summary="6-8 GiB VRAM でハイブリッド CPU-SIMD 実行、12 GiB 以上で 23/23 MoE 層を全 GPU 常駐できます。",
+        quant_kind="ternary",
     ),
     ModelPreset(
         id="rp-w4a8",
@@ -48,6 +50,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=True,
         supports_looped_lora=True,
         summary="3値化より表現精度を重視したい 8-24 GiB VRAM 環境向けの 4bit 版です。",
+        quant_kind="w4a8",
     ),
     ModelPreset(
         id="rp-bf16",
@@ -61,6 +64,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=True,
         supports_looped_lora=True,
         summary="フル精度 BF16 本体に加え、未編集 Engram と個別キャラ LoRA 作成キットを含みます。",
+        quant_kind="bf16",
     ),
     ModelPreset(
         id="novel-bf16",
@@ -74,6 +78,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=False,
         supports_looped_lora=True,
         summary="日本語の情景描写と <think> 構成思考に特化した小説執筆モデルです。",
+        quant_kind="bf16",
     ),
     ModelPreset(
         id="rp-gguf",
@@ -87,6 +92,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=False,
         supports_looped_lora=False,
         summary="llama.cpp・LM Studio・KoboldCpp で使う方向けの外部ランタイム用バンドルです。",
+        quant_kind="gguf",
     ),
     ModelPreset(
         id="novel-gguf",
@@ -100,6 +106,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=False,
         supports_looped_lora=False,
         summary="高精度 Q8_0 で小説執筆したい方向けの llama.cpp 用モデルです。",
+        quant_kind="gguf",
     ),
     ModelPreset(
         id="rp-ternary-abliterated",
@@ -113,6 +120,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=True,
         supports_looped_lora=True,
         summary="OR-Bench 拒否 -31.1%・Teacher KL 0.00246 の低拒否 3値化 RP 版です。6-8 GiB VRAM で Engram と併用できます。",
+        quant_kind="ternary",
     ),
     ModelPreset(
         id="novel-bf16-abliterated",
@@ -126,6 +134,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=False,
         supports_looped_lora=True,
         summary="文学 PPL 差分 +0.144% に抑えた低拒否 BF16 小説執筆モデルです。",
+        quant_kind="bf16",
     ),
     ModelPreset(
         id="rp-gguf-abliterated",
@@ -139,6 +148,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=False,
         supports_looped_lora=False,
         summary="llama.cpp 向けの厳密3値化 TQ2_0 低拒否 RP 版です。--llama-server-url プロキシにも対応します。",
+        quant_kind="gguf",
     ),
     ModelPreset(
         id="novel-gguf-abliterated",
@@ -152,6 +162,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         supports_engram=False,
         supports_looped_lora=False,
         summary="llama.cpp 向けの高精度 Q8_0 低拒否小説執筆版です。--llama-server-url プロキシにも対応します。",
+        quant_kind="gguf",
     ),
 )
 

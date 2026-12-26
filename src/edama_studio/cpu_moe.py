@@ -23,11 +23,13 @@ _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parents[1]
 _PKG_CSRC_PATH = _PKG_DIR / "csrc" / "edama_cpu_moe.cpp"
 _CSRC_PATH = _PKG_CSRC_PATH if _PKG_CSRC_PATH.is_file() else (_REPO_ROOT / "csrc" / "edama_cpu_moe.cpp")
+_PREBUILT_DIR = _PKG_DIR / "prebuilt"
 _RUST_DIR = _REPO_ROOT / "rust_cpu_moe"
 _CACHE_DIR = Path.home() / ".cache" / "edama-studio"
 
 _LOAD_LOCK = threading.Lock()
 _CACHED_KERNEL: NativeCpuMoeKernel | None | bool = False
+_AUTO_KERNEL = object()
 
 
 @dataclass(frozen=True)
@@ -99,31 +101,60 @@ def _lib_ext() -> str:
 def _build_cpp_kernel() -> tuple[Path, str] | None:
     if not _CSRC_PATH.is_file():
         return None
-    compiler = shutil.which("g++") or shutil.which("clang++")
-    if compiler is None:
-        return None
     src_hash = hashlib.sha256(_CSRC_PATH.read_bytes()).hexdigest()[:12]
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     out_path = _CACHE_DIR / f"edama_cpu_moe_cpp_{src_hash}{_lib_ext()}"
     if out_path.is_file():
         return out_path, "cpp"
 
-    cmd = [compiler, "-O3", "-std=c++17", "-shared", "-fPIC"]
-    machine = platform.machine().lower()
-    if machine in ("x86_64", "amd64"):
-        cmd.extend(["-march=native"])
-    cmd.extend([str(_CSRC_PATH), "-o", str(out_path)])
-    if platform.system().lower() != "windows":
-        cmd.append("-pthread")
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        fallback_cmd = [compiler, "-O3", "-std=c++17", "-shared", "-fPIC", str(_CSRC_PATH), "-o", str(out_path)]
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is not None:
+        cmd = [compiler, "-O3", "-std=c++17", "-shared", "-fPIC"]
+        machine = platform.machine().lower()
+        if machine in ("x86_64", "amd64"):
+            cmd.extend(["-march=native"])
+        cmd.extend([str(_CSRC_PATH), "-o", str(out_path)])
         if platform.system().lower() != "windows":
-            fallback_cmd.append("-pthread")
-        res2 = subprocess.run(fallback_cmd, capture_output=True, text=True)
-        if res2.returncode != 0:
+            cmd.append("-pthread")
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            fallback_cmd = [compiler, "-O3", "-std=c++17", "-shared", "-fPIC", str(_CSRC_PATH), "-o", str(out_path)]
+            if platform.system().lower() != "windows":
+                fallback_cmd.append("-pthread")
+            res2 = subprocess.run(fallback_cmd, capture_output=True, text=True)
+            if res2.returncode != 0:
+                return None
+        return out_path, "cpp"
+
+    if platform.system().lower() == "windows":
+        cl = shutil.which("cl")
+        if cl is not None:
+            res = subprocess.run(
+                [cl, "/nologo", "/O2", "/std:c++17", "/arch:AVX2", "/EHsc", "/LD", str(_CSRC_PATH), f"/Fe:{out_path}"],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0 and out_path.is_file():
+                return out_path, "cpp"
+    return None
+
+
+def _load_prebuilt_windows_kernel() -> tuple[Path, str] | None:
+    if platform.system().lower() != "windows":
+        return None
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return None
+    dll_path = _PREBUILT_DIR / "edama_cpu_moe_win_amd64.dll"
+    if not dll_path.is_file():
+        return None
+    sha_path = _PREBUILT_DIR / "edama_cpu_moe_win_amd64.sha256"
+    cargo_toml = _RUST_DIR / "Cargo.toml"
+    lib_rs = _RUST_DIR / "src" / "lib.rs"
+    if cargo_toml.is_file() and lib_rs.is_file() and shutil.which("cargo") is not None and sha_path.is_file():
+        cur_hash = hashlib.sha256(cargo_toml.read_bytes() + lib_rs.read_bytes()).hexdigest()[:12]
+        if sha_path.read_text(encoding="utf-8").strip() != cur_hash:
             return None
-    return out_path, "cpp"
+    return dll_path, "rust-prebuilt"
 
 
 def _build_rust_kernel() -> tuple[Path, str] | None:
@@ -184,7 +215,12 @@ def load_native_cpu_moe(force_rebuild: bool = False) -> NativeCpuMoeKernel | Non
             _CACHED_KERNEL = None
             return None
 
-        builders = [_build_rust_kernel, _build_cpp_kernel] if prefer == "rust" else [_build_cpp_kernel, _build_rust_kernel]
+        if prefer == "rust":
+            builders = [_load_prebuilt_windows_kernel, _build_rust_kernel, _build_cpp_kernel]
+        elif prefer == "cpp":
+            builders = [_build_cpp_kernel, _load_prebuilt_windows_kernel, _build_rust_kernel]
+        else:
+            builders = [_build_cpp_kernel, _load_prebuilt_windows_kernel, _build_rust_kernel]
         for builder in builders:
             try:
                 built = builder()
@@ -303,7 +339,7 @@ def cpu_moe_ternary_forward(
     is_relu2: bool,
     act_fn,
     num_threads: int | None = None,
-    kernel: NativeCpuMoeKernel | None = None,
+    kernel: NativeCpuMoeKernel | None | object = _AUTO_KERNEL,
 ) -> torch.Tensor:
     t_dim, k_dim = int(hidden_states.shape[0]), int(hidden_states.shape[1])
     if t_dim == 0:
@@ -315,7 +351,7 @@ def cpu_moe_ternary_forward(
     idx_cpu = top_k_index.detach().to(device="cpu", dtype=torch.int32).contiguous()
     w_cpu = top_k_weights.detach().to(device="cpu", dtype=torch.float32).contiguous()
 
-    kern = kernel if kernel is not None else load_native_cpu_moe()
+    kern = load_native_cpu_moe() if kernel is _AUTO_KERNEL else kernel
     if kern is not None and k_dim % 64 == 0 and m_dim % 64 == 0:
         out_cpu = torch.empty((t_dim, k_dim), dtype=torch.float32, device="cpu")
         kern.lib.edama_cpu_moe_ternary_f32(
@@ -355,7 +391,7 @@ def cpu_moe_int4_forward(
     is_w4a8: bool,
     act_fn,
     num_threads: int | None = None,
-    kernel: NativeCpuMoeKernel | None = None,
+    kernel: NativeCpuMoeKernel | None | object = _AUTO_KERNEL,
 ) -> torch.Tensor:
     t_dim, k_dim = int(hidden_states.shape[0]), int(hidden_states.shape[1])
     if t_dim == 0:
@@ -367,7 +403,7 @@ def cpu_moe_int4_forward(
     idx_cpu = top_k_index.detach().to(device="cpu", dtype=torch.int32).contiguous()
     w_cpu = top_k_weights.detach().to(device="cpu", dtype=torch.float32).contiguous()
 
-    kern = kernel if kernel is not None else load_native_cpu_moe()
+    kern = load_native_cpu_moe() if kernel is _AUTO_KERNEL else kernel
     if kern is not None and k_dim % 64 == 0 and m_dim % 64 == 0:
         out_cpu = torch.empty((t_dim, k_dim), dtype=torch.float32, device="cpu")
         kern.lib.edama_cpu_moe_int4_f32(
@@ -421,7 +457,12 @@ def install_hybrid_cpu_moe_patches(
             layer_residency[name] = "gpu"
             continue
         cpu_layers += 1
-        layer_residency[name] = "cpu_simd" if kernel is not None else "cpu_pytorch"
+        if kernel is not None:
+            layer_residency[name] = "cpu_simd"
+        elif getattr(mod, "is_pinned", False) or torch.cuda.is_available():
+            layer_residency[name] = "cpu_pinned_gpu_bmm"
+        else:
+            layer_residency[name] = "cpu_pytorch"
         if getattr(mod, "_edama_hybrid_patched", False):
             patched_layers += 1
             continue
@@ -438,7 +479,10 @@ def install_hybrid_cpu_moe_patches(
                     use_cpu_kernel = (
                         not training_grad
                         and experts.up_q2.device.type == "cpu"
-                        and (hidden_states.device.type == "cpu" or t_dim <= max_cpu_batch_tokens)
+                        and (
+                            hidden_states.device.type == "cpu"
+                            or (kernel is not None and t_dim <= max_cpu_batch_tokens)
+                        )
                     )
                     if not use_cpu_kernel:
                         return orig_fn(hidden_states, top_k_index, top_k_weights)
@@ -466,7 +510,10 @@ def install_hybrid_cpu_moe_patches(
                     use_cpu_kernel = (
                         not training_grad
                         and experts.up_packed.device.type == "cpu"
-                        and (hidden_states.device.type == "cpu" or t_dim <= max_cpu_batch_tokens)
+                        and (
+                            hidden_states.device.type == "cpu"
+                            or (kernel is not None and t_dim <= max_cpu_batch_tokens)
+                        )
                     )
                     if not use_cpu_kernel:
                         return orig_fn(hidden_states, top_k_index, top_k_weights)
@@ -491,8 +538,15 @@ def install_hybrid_cpu_moe_patches(
 
         patched_layers += 1
 
+    if kernel is not None:
+        backend_label = kernel.backend_name
+    elif torch.cuda.is_available():
+        backend_label = "pytorch_gpu_bmm_fallback"
+    else:
+        backend_label = "pytorch_fallback"
+
     return {
-        "backend": kernel.backend_name if kernel is not None else "pytorch_fallback",
+        "backend": backend_label,
         "kernel_path": str(kernel.path) if kernel is not None else None,
         "has_avx2_fma": bool(kernel.has_avx2_fma) if kernel is not None else False,
         "has_multithread": bool(kernel.has_openmp_or_pool) if kernel is not None else False,

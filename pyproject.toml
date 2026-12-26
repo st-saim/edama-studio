@@ -32,7 +32,7 @@ edama-studio = "edama_studio.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-edama_studio = ["static/*", "assets/*", "csrc/*", "docs/*"]
+edama_studio = ["static/*", "assets/*", "csrc/*", "docs/*", "prebuilt/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

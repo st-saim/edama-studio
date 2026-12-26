@@ -253,10 +253,114 @@ struct SyncMutPtr(*mut f32);
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
+#[inline]
+fn has_avx2_fma() -> bool {
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            false
+        }
+    })
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let sum4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum4);
+    let sum2 = _mm_add_ps(sum4, shuf);
+    let shuf2 = _mm_movehl_ps(sum2, sum2);
+    _mm_cvtss_f32(_mm_add_ss(sum2, shuf2))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q2_group64_row_avx2(
+    q_row: &[u8],
+    s_row: &[u16],
+    n_groups: usize,
+    v0: &[f32],
+    v1: &[f32],
+    v2: &[f32],
+    v3: &[f32],
+    lut: &[f32; 65536],
+) -> f32 {
+    use std::arch::x86_64::*;
+    let mask3 = _mm256_set1_epi32(0x03);
+    let one = _mm256_set1_epi32(1);
+    let mut acc = 0.0f32;
+    let qp = q_row.as_ptr();
+    let v0p = v0.as_ptr();
+    let v1p = v1.as_ptr();
+    let v2p = v2.as_ptr();
+    let v3p = v3.as_ptr();
+    for g in 0..n_groups {
+        let qb = g * 16;
+        let mut gacc = _mm256_setzero_ps();
+        for step in 0..2 {
+            let off = qb + step * 8;
+            let raw = std::ptr::read_unaligned(qp.add(off) as *const i64);
+            let u32_8 = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(raw));
+            let c0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(u32_8, mask3), one));
+            let c1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32(u32_8, 2), mask3), one));
+            let c2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32(u32_8, 4), mask3), one));
+            let c3 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32(u32_8, 6), mask3), one));
+            gacc = _mm256_fmadd_ps(c0, _mm256_loadu_ps(v0p.add(off)), gacc);
+            gacc = _mm256_fmadd_ps(c1, _mm256_loadu_ps(v1p.add(off)), gacc);
+            gacc = _mm256_fmadd_ps(c2, _mm256_loadu_ps(v2p.add(off)), gacc);
+            gacc = _mm256_fmadd_ps(c3, _mm256_loadu_ps(v3p.add(off)), gacc);
+        }
+        acc += hsum256_ps(gacc) * lut[s_row[g] as usize];
+    }
+    acc
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_int4_group64_row_avx2(
+    p_row: &[u8],
+    s_row: &[u16],
+    n_groups: usize,
+    v0: &[f32],
+    v1: &[f32],
+) -> f32 {
+    use std::arch::x86_64::*;
+    let mask15 = _mm256_set1_epi32(0x0F);
+    let eight = _mm256_set1_epi32(8);
+    let mut acc = 0.0f32;
+    let pp = p_row.as_ptr();
+    let v0p = v0.as_ptr();
+    let v1p = v1.as_ptr();
+    for g in 0..n_groups {
+        let qb = g * 32;
+        let mut gacc = _mm256_setzero_ps();
+        for step in 0..4 {
+            let off = qb + step * 8;
+            let raw = std::ptr::read_unaligned(pp.add(off) as *const i64);
+            let u32_8 = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(raw));
+            let lo = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(u32_8, mask15), eight));
+            let hi = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32(u32_8, 4), mask15), eight));
+            gacc = _mm256_fmadd_ps(lo, _mm256_loadu_ps(v0p.add(off)), gacc);
+            gacc = _mm256_fmadd_ps(hi, _mm256_loadu_ps(v1p.add(off)), gacc);
+        }
+        acc += hsum256_ps(gacc) * bf16_to_f32(s_row[g]);
+    }
+    acc
+}
+
 #[no_mangle]
 pub extern "C" fn edama_cpu_moe_backend_info() -> i32 {
-    // bit 0 = multithreaded pool, bit 2 = rust native cdylib
-    1 | 4
+    // bit 0 = multithreaded pool, bit 1 = AVX2+FMA, bit 2 = rust native cdylib
+    let avx = if has_avx2_fma() { 2 } else { 0 };
+    1 | avx | 4
 }
 
 #[no_mangle]
@@ -341,6 +445,7 @@ pub unsafe extern "C" fn edama_cpu_moe_ternary_f32(
         (pool.num_workers / 2).clamp(1, 8)
     };
     let relu2_flag = is_relu2 != 0;
+    let use_avx2 = has_avx2_fma();
 
     let mut hidden = vec![0.0f32; s_n * m_n];
     let hid_ptr = SyncMutPtr(hidden.as_mut_ptr());
@@ -356,6 +461,31 @@ pub unsafe extern "C" fn edama_cpu_moe_ternary_f32(
             let ap = pairs[s];
             let r_off = (ap.exp * m_n + row) * nb_k;
             let s_off = (ap.exp * m_n + row) * g_k;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let u = if use_avx2 {
+                dot_q2_group64_row_avx2(
+                    &up_q2_s[r_off..r_off + nb_k],
+                    &up_sc_s[s_off..s_off + g_k],
+                    g_k,
+                    &xv0[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv1[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv2[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv3[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    lut,
+                )
+            } else {
+                dot_q2_group64_row(
+                    &up_q2_s[r_off..r_off + nb_k],
+                    &up_sc_s[s_off..s_off + g_k],
+                    g_k,
+                    &xv0[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv1[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv2[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv3[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    lut,
+                )
+            };
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             let u = dot_q2_group64_row(
                 &up_q2_s[r_off..r_off + nb_k],
                 &up_sc_s[s_off..s_off + g_k],
@@ -398,7 +528,32 @@ pub unsafe extern "C" fn edama_cpu_moe_ternary_f32(
             let ap = pairs[s];
             let r_off = (ap.exp * k_n + row) * nb_m;
             let s_off = (ap.exp * k_n + row) * g_m;
-            *p.0.add(idx) = dot_q2_group64_row(
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let val = if use_avx2 {
+                dot_q2_group64_row_avx2(
+                    &dn_q2_s[r_off..r_off + nb_m],
+                    &dn_sc_s[s_off..s_off + g_m],
+                    g_m,
+                    &hv0[s * nb_m..(s + 1) * nb_m],
+                    &hv1[s * nb_m..(s + 1) * nb_m],
+                    &hv2[s * nb_m..(s + 1) * nb_m],
+                    &hv3[s * nb_m..(s + 1) * nb_m],
+                    lut,
+                )
+            } else {
+                dot_q2_group64_row(
+                    &dn_q2_s[r_off..r_off + nb_m],
+                    &dn_sc_s[s_off..s_off + g_m],
+                    g_m,
+                    &hv0[s * nb_m..(s + 1) * nb_m],
+                    &hv1[s * nb_m..(s + 1) * nb_m],
+                    &hv2[s * nb_m..(s + 1) * nb_m],
+                    &hv3[s * nb_m..(s + 1) * nb_m],
+                    lut,
+                )
+            };
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let val = dot_q2_group64_row(
                 &dn_q2_s[r_off..r_off + nb_m],
                 &dn_sc_s[s_off..s_off + g_m],
                 g_m,
@@ -408,6 +563,7 @@ pub unsafe extern "C" fn edama_cpu_moe_ternary_f32(
                 &hv3[s * nb_m..(s + 1) * nb_m],
                 lut,
             );
+            *p.0.add(idx) = val;
         }
     });
 
@@ -504,6 +660,7 @@ pub unsafe extern "C" fn edama_cpu_moe_int4_f32(
         (pool.num_workers / 2).clamp(1, 8)
     };
     let relu2_flag = is_relu2 != 0;
+    let use_avx2 = has_avx2_fma();
 
     let mut hidden = vec![0.0f32; s_n * m_n];
     let hid_ptr = SyncMutPtr(hidden.as_mut_ptr());
@@ -519,6 +676,25 @@ pub unsafe extern "C" fn edama_cpu_moe_int4_f32(
             let ap = pairs[s];
             let r_off = (ap.exp * m_n + row) * nb_k;
             let s_off = (ap.exp * m_n + row) * g_k;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let u = if use_avx2 {
+                dot_int4_group64_row_avx2(
+                    &up_p_s[r_off..r_off + nb_k],
+                    &up_sc_s[s_off..s_off + g_k],
+                    g_k,
+                    &xv0[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv1[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                )
+            } else {
+                dot_int4_group64_row(
+                    &up_p_s[r_off..r_off + nb_k],
+                    &up_sc_s[s_off..s_off + g_k],
+                    g_k,
+                    &xv0[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                    &xv1[ap.tok * nb_k..(ap.tok + 1) * nb_k],
+                )
+            };
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             let u = dot_int4_group64_row(
                 &up_p_s[r_off..r_off + nb_k],
                 &up_sc_s[s_off..s_off + g_k],
@@ -557,13 +733,33 @@ pub unsafe extern "C" fn edama_cpu_moe_int4_f32(
             let ap = pairs[s];
             let r_off = (ap.exp * k_n + row) * nb_m;
             let s_off = (ap.exp * k_n + row) * g_m;
-            *p.0.add(idx) = dot_int4_group64_row(
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let val = if use_avx2 {
+                dot_int4_group64_row_avx2(
+                    &dn_p_s[r_off..r_off + nb_m],
+                    &dn_sc_s[s_off..s_off + g_m],
+                    g_m,
+                    &hv0[s * nb_m..(s + 1) * nb_m],
+                    &hv1[s * nb_m..(s + 1) * nb_m],
+                )
+            } else {
+                dot_int4_group64_row(
+                    &dn_p_s[r_off..r_off + nb_m],
+                    &dn_sc_s[s_off..s_off + g_m],
+                    g_m,
+                    &hv0[s * nb_m..(s + 1) * nb_m],
+                    &hv1[s * nb_m..(s + 1) * nb_m],
+                )
+            };
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let val = dot_int4_group64_row(
                 &dn_p_s[r_off..r_off + nb_m],
                 &dn_sc_s[s_off..s_off + g_m],
                 g_m,
                 &hv0[s * nb_m..(s + 1) * nb_m],
                 &hv1[s * nb_m..(s + 1) * nb_m],
             );
+            *p.0.add(idx) = val;
         }
     });
 
